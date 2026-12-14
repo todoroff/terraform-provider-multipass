@@ -5,17 +5,35 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	guestpath "path"
 	"path/filepath"
 	"runtime"
 	"slices"
 	"strings"
 	"time"
 
+	"github.com/hashicorp/go-version"
 	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/todoroff/terraform-provider-multipass/internal/models"
 	"github.com/todoroff/terraform-provider-multipass/internal/multipasscli"
 )
+
+const mountHome = "/home/ubuntu"
+
+var absoluteMountTargetsSince = version.Must(version.NewVersion("1.17.0"))
+
+// Starting with 1.17 the daemon resolves relative targets under the guest
+// home on mount, but umount still looks up the normalized target verbatim.
+func (r *instanceResource) mountTarget(target string) string {
+	if !guestpath.IsAbs(target) {
+		daemon, err := version.NewVersion(r.versions.Daemon)
+		if err == nil && daemon.GreaterThanOrEqual(absoluteMountTargetsSince) {
+			return guestpath.Join(mountHome, target)
+		}
+	}
+	return guestpath.Clean(target)
+}
 
 // A target identifies one daemon mount, even when two blocks use the same source.
 func (r *instanceResource) validateMountTargets(mounts []mountConfigModel) diag.Diagnostics {
@@ -81,15 +99,25 @@ func (r *instanceResource) inspectMounts(ctx context.Context, state *instanceRes
 	}
 	// Legacy and absolute keys for the same target can coexist after an
 	// upgrade. Only an ambiguity affecting a managed target blocks the change.
+	const unknownVersion = "cannot resolve relative mount %q without a known Multipass daemon version. Check 'multipass version' and retry"
+	_, versionErr := version.NewVersion(r.versions.Daemon)
 	managed := make(map[string]bool, len(state.Mounts)+len(desired))
 	for _, configs := range [][]mountConfigModel{state.Mounts, desired} {
 		for _, config := range configs {
-			managed[r.mountTarget(config.InstancePath.ValueString())] = true
+			target := r.mountTarget(config.InstancePath.ValueString())
+			if versionErr != nil && !guestpath.IsAbs(target) {
+				return nil, fmt.Errorf(unknownVersion, target)
+			}
+			managed[target] = true
 		}
 	}
 	attached := make(map[string]models.Mount, len(managed))
 	for _, mount := range instance.Mounts {
 		target := r.mountTarget(mount.InstancePath)
+		// An absolute configuration can also refer to a legacy relative key.
+		if versionErr != nil && !guestpath.IsAbs(target) && managed[guestpath.Join(mountHome, target)] {
+			return nil, fmt.Errorf(unknownVersion, target)
+		}
 		if !managed[target] {
 			continue
 		}

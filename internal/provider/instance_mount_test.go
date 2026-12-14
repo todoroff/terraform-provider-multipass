@@ -232,6 +232,52 @@ func TestRelativeUnmountUsesDaemonTarget(t *testing.T) {
 	}
 }
 
+func TestMountUpdateRequiresVersionToResolveRelativeTargets(t *testing.T) {
+	for _, tc := range []struct {
+		name, version, configured, reported string
+	}{
+		{"missing daemon version", "", "project", "/home/ubuntu/project"},
+		{"invalid daemon version", "unknown", "project", "/home/ubuntu/project"},
+		{"legacy relative key", "", "/home/ubuntu/project", "project"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			c := newMountUpdateClient(map[string]string{tc.reported: "/host"})
+			r := &instanceResource{client: c, commandTimeout: time.Second, versions: models.VersionInfo{Client: "1.17.0", Daemon: tc.version}}
+			s := resourceSchema(r)
+			typ := s.Type().TerraformType(ctx).(tftypes.Object).AttributeTypes["mounts"].(tftypes.List).ElementType
+			values := resizeValues()
+			values["mounts"] = []tftypes.Value{mountValue(typ, "/host", tc.configured)}
+			state := tfsdk.State{Schema: s, Raw: resourceValue(s, values)}
+			plan := tfsdk.Plan{Schema: s, Raw: resourceValue(s, resizeValues())}
+			resp := resource.UpdateResponse{State: state}
+			r.Update(ctx, resource.UpdateRequest{State: state, Plan: plan}, &resp)
+			if !resp.Diagnostics.HasError() || !strings.Contains(resp.Diagnostics.Errors()[0].Detail(), "daemon version") ||
+				len(c.calls) != 0 || !resp.State.Raw.Equal(state.Raw) {
+				t.Fatalf("lost mount with unknown version: %v, %v, %s", c.calls, resp.Diagnostics, resp.State.Raw)
+			}
+			r.versions.Daemon = "1.17.0"
+			retry := resource.UpdateResponse{State: resp.State}
+			r.Update(ctx, resource.UpdateRequest{State: resp.State, Plan: plan}, &retry)
+			if retry.Diagnostics.HasError() || !reflect.DeepEqual(c.calls, []string{"unmount vm:" + tc.reported}) {
+				t.Fatalf("retry: %v, %v", c.calls, retry.Diagnostics)
+			}
+		})
+	}
+}
+
+func TestUnrelatedRelativeMountDoesNotRequireDaemonVersion(t *testing.T) {
+	ctx := context.Background()
+	c := newMountUpdateClient(map[string]string{"project": "/manual", "/data": "/host"})
+	r := &instanceResource{client: c}
+	state := instanceResourceModel{Name: types.StringValue("vm"), Mounts: []mountConfigModel{
+		{HostPath: types.StringValue("/host"), InstancePath: types.StringValue("/data")},
+	}}
+	if err := r.applyMountChanges(ctx, ctx, &state, nil); err != nil || !reflect.DeepEqual(c.calls, []string{"unmount vm:/data"}) {
+		t.Fatalf("unrelated relative target blocked removal: %v, %v", c.calls, err)
+	}
+}
+
 func TestEmptyMountReportRequiresEnabledMounts(t *testing.T) {
 	for _, tc := range []struct {
 		name     string

@@ -6,12 +6,10 @@ import (
 	"errors"
 	"fmt"
 	"os/exec"
-	guestpath "path"
 	"strconv"
 	"strings"
 	"time"
 
-	"github.com/hashicorp/go-version"
 	"github.com/hashicorp/terraform-plugin-framework-timeouts/resource/timeouts"
 	"github.com/hashicorp/terraform-plugin-framework-validators/boolvalidator"
 	"github.com/hashicorp/terraform-plugin-framework-validators/int64validator"
@@ -867,18 +865,6 @@ func mountConfigToModel(m mountConfigModel) models.Mount {
 		InstancePath: m.InstancePath.ValueString(),
 		ReadOnly:     m.ReadOnly.ValueBool(),
 	}
-}
-
-// Starting with 1.17 the daemon resolves relative targets under the guest
-// home on mount, but umount still looks up the normalized target verbatim.
-func (r *instanceResource) mountTarget(target string) string {
-	if !guestpath.IsAbs(target) {
-		daemon, err := version.NewVersion(r.versions.Daemon)
-		if err == nil && daemon.GreaterThanOrEqual(version.Must(version.NewVersion("1.17.0"))) {
-			return guestpath.Join("/home/ubuntu", target)
-		}
-	}
-	return guestpath.Clean(target)
 }
 
 func mountDifference(configs, exclude []mountConfigModel) []mountConfigModel {
