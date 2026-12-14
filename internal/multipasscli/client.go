@@ -39,6 +39,7 @@ type Client interface {
 	RestartInstance(ctx context.Context, name string) error
 	DeleteInstance(ctx context.Context, name string, purge bool) error
 	RecoverInstance(ctx context.Context, name string) error
+	GetPrimary(ctx context.Context) (string, error)
 	SetPrimary(ctx context.Context, name string) error
 	ListImages(ctx context.Context, refresh bool) ([]models.Image, error)
 	ListNetworks(ctx context.Context, refresh bool) ([]models.Network, error)
@@ -326,6 +327,14 @@ func (c *client) DeleteInstance(ctx context.Context, name string, purge bool) er
 
 func (c *client) RecoverInstance(ctx context.Context, name string) error {
 	return c.runSimple(ctx, "recover", name)
+}
+
+func (c *client) GetPrimary(ctx context.Context) (string, error) {
+	out, err := c.run(ctx, "get", "--raw", "client.primary-name")
+	if err != nil {
+		return "", err
+	}
+	return strings.TrimSpace(ansiRegex.ReplaceAllString(string(out), "")), nil
 }
 
 func (c *client) SetPrimary(ctx context.Context, name string) error {

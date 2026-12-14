@@ -258,6 +258,74 @@ func TestEmptyInstanceNameRejectedBeforeLaunch(t *testing.T) {
 	}
 }
 
+type primaryTestClient struct {
+	*testClient
+	current string
+	setErr  error
+	sets    int
+}
+
+func (c *primaryTestClient) SetPrimary(_ context.Context, name string) error {
+	c.sets++
+	if c.setErr == nil {
+		c.current = name
+	}
+	return c.setErr
+}
+
+func (c *primaryTestClient) GetPrimary(context.Context) (string, error) {
+	return c.current, nil
+}
+
+func TestPrimaryFailureRetainsVMWithoutClaimingSuccess(t *testing.T) {
+	ctx := context.Background()
+	c := &primaryTestClient{
+		testClient: &testClient{launchInstance: func(context.Context, models.LaunchOptions) error { return nil }},
+		setErr:     errors.New("setting rejected"),
+	}
+	r := &instanceResource{client: c, commandTimeout: time.Second}
+	s := resourceSchema(r)
+	values := map[string]any{"name": "vm", "primary": true, "networks": []tftypes.Value{}, "mounts": []tftypes.Value{}}
+	plan := tfsdk.Plan{Schema: s, Raw: resourceValue(s, values)}
+	resp := resource.CreateResponse{State: tfsdk.State{Schema: s}}
+	r.Create(ctx, resource.CreateRequest{Plan: plan}, &resp)
+	var got instanceResourceModel
+	if d := resp.State.Get(ctx, &got); d.HasError() {
+		t.Fatal(d)
+	}
+	if !resp.Diagnostics.HasError() || got.ID.ValueString() != "vm" || got.Primary.ValueBool() || c.sets != 1 {
+		t.Fatalf("state=%+v diagnostics=%v", got, resp.Diagnostics)
+	}
+	c.current = "vm"
+	resp = resource.CreateResponse{State: tfsdk.State{Schema: s}}
+	r.Create(ctx, resource.CreateRequest{Plan: plan}, &resp)
+	if resp.Diagnostics.HasError() || resp.State.Get(ctx, &got).HasError() || !got.Primary.ValueBool() {
+		t.Fatalf("failed to recognize effective setting: %+v, %v", got, resp.Diagnostics)
+	}
+}
+
+func TestPrimaryRefreshAllowsInPlaceRetry(t *testing.T) {
+	ctx := context.Background()
+	c := &primaryTestClient{testClient: newResizeFixture().client, current: "another-vm"}
+	r := &instanceResource{client: c, commandTimeout: time.Second}
+	s := resourceSchema(r)
+	values := resizeValues()
+	values["primary"] = true
+	plan := tfsdk.Plan{Schema: s, Raw: resourceValue(s, values)}
+	state := tfsdk.State{Schema: s, Raw: plan.Raw}
+	read := resource.ReadResponse{State: state}
+	r.Read(ctx, resource.ReadRequest{State: state}, &read)
+	var got instanceResourceModel
+	if read.Diagnostics.HasError() || read.State.Get(ctx, &got).HasError() || got.Primary.ValueBool() || c.sets != 0 {
+		t.Fatalf("refresh failed to detect primary drift: %+v, %v", got, read.Diagnostics)
+	}
+	update := resource.UpdateResponse{State: read.State}
+	r.Update(ctx, resource.UpdateRequest{State: read.State, Plan: plan}, &update)
+	if update.Diagnostics.HasError() || update.State.Get(ctx, &got).HasError() || !got.Primary.ValueBool() || c.current != "vm" || c.sets != 1 {
+		t.Fatalf("retry failed: %+v, %v", got, update.Diagnostics)
+	}
+}
+
 func TestListFallbackRetainsInfoOnlyMetadata(t *testing.T) {
 	ctx := context.Background()
 	f := newResizeFixture()
@@ -348,7 +416,7 @@ func TestLaunchRecoveryExpiryRetainsOnlyObservedInstances(t *testing.T) {
 				}
 				var got instanceResourceModel
 				if resp.State.Raw.IsNull() || resp.State.Get(ctx, &got).HasError() || got.ID.ValueString() != "vm" ||
-					got.State.ValueString() != status || got.Zone.ValueString() != "zone2" || got.CPUs.ValueInt64() != 1 {
+					got.State.ValueString() != status || got.Zone.ValueString() != "zone2" || got.CPUs.ValueInt64() != 1 || got.Primary.ValueBool() {
 					t.Fatalf("lost partially created VM: %+v, diagnostics=%v", got, resp.Diagnostics)
 				}
 			})

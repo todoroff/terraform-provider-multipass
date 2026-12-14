@@ -68,6 +68,14 @@ func TestMain(m *testing.M) {
 	os.Exit(m.Run())
 }
 
+func TestGetPrimaryReadsClientSetting(t *testing.T) {
+	c, _ := recordingClient(t)
+	t.Setenv("MULTIPASS_TEST_RESPONSES", `{"get --raw client.primary-name":{"Stdout":"dev-vm\r\n"}}`)
+	if name, err := c.GetPrimary(context.Background()); err != nil || name != "dev-vm" {
+		t.Fatalf("primary=%q err=%v", name, err)
+	}
+}
+
 func TestUnmountRequiresSpecificTarget(t *testing.T) {
 	c, logPath := recordingClient(t)
 	if err := c.Unmount(context.Background(), "vm", models.Mount{}); err == nil {

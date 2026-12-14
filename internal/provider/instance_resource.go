@@ -397,6 +397,10 @@ func (r *instanceResource) Create(ctx context.Context, req resource.CreateReques
 	// subsequently fails. Resolve computed launch defaults and initialize remote
 	// metadata so a failed refresh cannot leave unknown values in saved state.
 	plan.ID = types.StringValue(opts.Name)
+	if opts.Primary {
+		// Earlier failures can also prevent the client setting from being applied.
+		plan.Primary = types.BoolValue(false)
+	}
 	if plan.Zone.IsUnknown() {
 		plan.Zone = types.StringNull()
 	}
@@ -444,13 +448,32 @@ func (r *instanceResource) Create(ctx context.Context, req resource.CreateReques
 	}
 
 	if opts.Primary {
-		if err := r.client.SetPrimary(ctx, opts.Name); err != nil {
-			resp.Diagnostics.AddWarning("Failed to set primary", err.Error())
+		if err := r.ensurePrimary(ctx, opts.Name); err != nil {
+			resp.Diagnostics.AddError("Failed to set primary", fmt.Sprintf("The VM was created but could not be confirmed as primary: %v. Terraform may plan to replace the VM on retry.", err))
+		} else {
+			plan.Primary = types.BoolValue(true)
 		}
 	}
 
 	refreshDiags := r.refreshState(ctx, opts.Name, &plan)
 	resp.Diagnostics.Append(refreshDiags...)
+}
+
+func (r *instanceResource) ensurePrimary(ctx context.Context, name string) error {
+	err := r.client.SetPrimary(ctx, name)
+	if err == nil {
+		return nil
+	}
+	// A timed-out write may have taken effect. Avoid failing creation when
+	// the actual client setting already matches the request.
+	current, readErr := r.client.GetPrimary(ctx)
+	if readErr != nil {
+		return fmt.Errorf("%w (checking the primary name also failed: %v)", err, readErr)
+	}
+	if current != name {
+		return err
+	}
+	return nil
 }
 
 func (r *instanceResource) Read(ctx context.Context, req resource.ReadRequest, resp *resource.ReadResponse) {
@@ -551,6 +574,14 @@ func (r *instanceResource) Read(ctx context.Context, req resource.ReadRequest, r
 	// Ensure id is always set — important after import where only name is populated.
 	state.ID = types.StringValue(name)
 	resp.Diagnostics.Append(applyInstanceToModel(ctx, instance, &state, fromList)...)
+	if state.Primary.ValueBool() {
+		current, err := r.client.GetPrimary(ctx)
+		if err != nil {
+			resp.Diagnostics.AddWarning("Failed to check primary instance", err.Error())
+		} else {
+			state.Primary = types.BoolValue(current == name)
+		}
+	}
 	if strings.EqualFold(instance.State, "Unavailable") {
 		resp.Diagnostics.AddWarning("Instance zone unavailable", "Retaining the instance and its last known allocations until its zone is re-enabled.")
 	} else {
@@ -628,7 +659,7 @@ func (r *instanceResource) Update(ctx context.Context, req resource.UpdateReques
 	}
 
 	if plan.Primary.ValueBool() && !state.Primary.ValueBool() {
-		if err := r.client.SetPrimary(ctx, plan.Name.ValueString()); err != nil {
+		if err := r.ensurePrimary(ctx, plan.Name.ValueString()); err != nil {
 			resp.Diagnostics.AddError("Failed to set primary", err.Error())
 			return
 		}

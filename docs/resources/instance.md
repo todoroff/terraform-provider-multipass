@@ -92,6 +92,10 @@ See `examples/cloud-init-lab` for a full template-driven setup.
 
 ## Behavior
 
+### Primary instance
+
+`primary = true` sets the local Multipass client's primary name. Refresh checks this setting for an instance previously marked primary, so a change can be corrected in place. If setting the primary name fails during creation and the requested name cannot be confirmed, the provider reports an error and retains the VM in state. Terraform may plan to replace that VM on the next apply. Review the plan before retrying.
+
 ### Availability zones
 
 Zone placement is read back during refresh and import. Older versions return null. Adding this attribute to existing state does not replace a VM unless explicitly configured placement differs. An `Unavailable` instance remains managed and retains its last known allocations; auto-recovery does not apply to zone outages. Re-enable the zone before updating the instance. See the [1.17 guide](../guides/multipass-1.17.md).
