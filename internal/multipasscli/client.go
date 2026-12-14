@@ -241,7 +241,8 @@ func (c *client) LaunchInstance(ctx context.Context, opts models.LaunchOptions) 
 			cliTimeout = remaining
 		}
 	}
-	args = append(args, "--timeout", fmt.Sprintf("%d", int(cliTimeout.Seconds())))
+	// Multipass rejects zero. The context still enforces sub-second deadlines.
+	args = append(args, "--timeout", fmt.Sprintf("%d", max(1, int(cliTimeout.Seconds()))))
 
 	if _, err := c.runWithStdin(ctx, stdin, args...); err != nil {
 		var cliErr *CLIError

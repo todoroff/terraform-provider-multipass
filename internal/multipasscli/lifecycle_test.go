@@ -131,6 +131,24 @@ func TestDeleteInstanceScopesPurge(t *testing.T) {
 	}
 }
 
+func TestLaunchSubsecondDeadlineUsesValidTimeout(t *testing.T) {
+	c, logPath := recordingClient(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 900*time.Millisecond)
+	defer cancel()
+	err := c.LaunchInstance(ctx, models.LaunchOptions{Name: "vm"})
+	// The deadline can interrupt a slow subprocess after it recorded its arguments.
+	if err != nil && !errors.Is(err, ErrTimeout) {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(logPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(data), `"--timeout","1"`) {
+		t.Fatalf("invalid CLI timeout: %s", data)
+	}
+}
+
 func TestLaunchNameCollision(t *testing.T) {
 	for _, tc := range []struct {
 		stderr    string
