@@ -414,12 +414,20 @@ func (r *instanceResource) Create(ctx context.Context, req resource.CreateReques
 	}()
 
 	if unready != nil {
+		plan.Mounts = []mountConfigModel{}
 		resp.Diagnostics.Append(applyInstanceToModel(ctx, unready, &plan, true)...)
 		return
 	}
 	if launchErr != nil && !errors.Is(launchErr, multipasscli.ErrTimeout) {
 		resp.Diagnostics.Append(r.refreshState(ctx, opts.Name, &plan)...)
 		return
+	}
+
+	if errors.Is(launchErr, multipasscli.ErrTimeout) && len(plan.Mounts) > 0 {
+		if err := r.recoverLaunchMounts(createCtx, &plan); err != nil {
+			resp.Diagnostics.AddError("Failed to recover launch mounts", err.Error())
+			return
+		}
 	}
 
 	if plan.WaitForCloudInit.ValueBool() {

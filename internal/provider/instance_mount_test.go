@@ -3,6 +3,7 @@ package provider
 import (
 	"context"
 	"errors"
+	"path/filepath"
 	"reflect"
 	"testing"
 	"time"
@@ -38,6 +39,69 @@ func mountValue(typ tftypes.Type, host, target string) tftypes.Value {
 		"instance_path": tftypes.NewValue(tftypes.String, target),
 		"read_only":     tftypes.NewValue(tftypes.Bool, false),
 	})
+}
+
+func TestRecoveredLaunchReconcilesMounts(t *testing.T) {
+	dir, err := filepath.Abs(".")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name        string
+		source      string
+		existing    string
+		infoErr     error
+		wantCalls   []string
+		wantManaged int
+		wantError   bool
+	}{
+		{name: "missing", source: "/data", wantCalls: []string{"mount /data vm:/work"}, wantManaged: 2},
+		{name: "already present", source: "/data", existing: "/data", wantManaged: 2},
+		{name: "conflicting target", source: "/data", existing: "/manual", wantManaged: 1, wantError: true},
+		{name: "mount failure", source: "/missing-new-host-data", wantCalls: []string{"mount /missing-new-host-data vm:/work"}, wantManaged: 1, wantError: true},
+		{name: "cannot inspect", source: "/data", infoErr: errors.New("info failed"), wantError: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			launched := false
+			c := &auditMountClient{Client: &testClient{
+				launchInstance: func(context.Context, models.LaunchOptions) error {
+					launched = true
+					return multipasscli.ErrTimeout
+				},
+				listInstances: func(context.Context, bool) ([]models.Instance, error) {
+					if !launched {
+						return nil, nil
+					}
+					return []models.Instance{{Name: "vm", State: "Running"}}, nil
+				},
+				getInstance: func(context.Context, string) (*models.Instance, error) {
+					mounts := []models.Mount{{HostPath: dir, InstancePath: "/home/ubuntu/project"}, {HostPath: "/home", InstancePath: "/home/ubuntu/Home"}}
+					if tc.existing != "" {
+						mounts = append(mounts, models.Mount{HostPath: tc.existing, InstancePath: "/work"})
+					}
+					return &models.Instance{Name: "vm", State: "Running", Mounts: mounts}, tc.infoErr
+				},
+			}}
+			r := &instanceResource{client: c, commandTimeout: time.Second, versions: zoneVersions}
+			ctx := context.Background()
+			s := resourceSchema(r)
+			typ := s.Type().TerraformType(ctx).(tftypes.Object).AttributeTypes["mounts"].(tftypes.List).ElementType
+			values := map[string]any{
+				"name": "vm", "networks": []tftypes.Value{},
+				"mounts": []tftypes.Value{mountValue(typ, ".", "project"), mountValue(typ, tc.source, "/work")},
+			}
+			resp := resource.CreateResponse{State: tfsdk.State{Schema: s}}
+			r.Create(ctx, resource.CreateRequest{Plan: tfsdk.Plan{Schema: s, Raw: resourceValue(s, values)}}, &resp)
+			var got instanceResourceModel
+			if d := resp.State.Get(ctx, &got); d.HasError() {
+				t.Fatal(d)
+			}
+			if resp.Diagnostics.HasError() != tc.wantError || !reflect.DeepEqual(c.calls, tc.wantCalls) ||
+				got.ID.ValueString() != "vm" || len(got.Mounts) != tc.wantManaged {
+				t.Fatalf("calls=%v state=%+v diagnostics=%v", c.calls, got, resp.Diagnostics)
+			}
+		})
+	}
 }
 
 func TestMountUpdateOnlyTouchesChangedTargets(t *testing.T) {

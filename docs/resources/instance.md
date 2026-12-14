@@ -131,7 +131,9 @@ Disk allocation growth does not guarantee the guest partition and filesystem hav
 
 ### Mounts and cloud-init
 
-Updates remove only the configured mount targets that changed or were removed. Other mounts, including the primary instance's automatic home mount, stay in place.
+Updates remove only the configured mount targets that changed or were removed. Other mounts, including the primary instance's automatic home mount, stay in place. The provider refuses to unmount a path containing a colon because the CLI can interpret it as a request to unmount every directory on the VM.
+
+After a launch timeout, the provider checks the recovered VM for configured mounts and attaches missing ones. If the mount list cannot be read or a target is already occupied by another source, creation reports an error and retains the VM for cleanup.
 
 `mounts.read_only` must be `false` or omitted. The Multipass CLI does not support read-only mounts; setting it to `true` is rejected before launch. A `:ro` suffix is a literal part of a Multipass mount path, not a permissions option.
 
