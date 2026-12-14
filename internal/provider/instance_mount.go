@@ -26,6 +26,11 @@ var absoluteMountTargetsSince = version.Must(version.NewVersion("1.17.0"))
 // Starting with 1.17 the daemon resolves relative targets under the guest
 // home on mount, but umount still looks up the normalized target verbatim.
 func (r *instanceResource) mountTarget(target string) string {
+	// Windows daemons store native separators as slashes. A Windows client
+	// can also target a POSIX daemon where a backslash is a literal character.
+	if strings.HasSuffix(r.versions.Daemon, "+win") || (!r.customServer && runtime.GOOS == "windows") {
+		target = strings.ReplaceAll(target, "\\", "/")
+	}
 	if !guestpath.IsAbs(target) {
 		daemon, err := version.NewVersion(r.versions.Daemon)
 		if err == nil && daemon.GreaterThanOrEqual(absoluteMountTargetsSince) {

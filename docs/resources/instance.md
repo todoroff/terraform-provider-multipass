@@ -137,6 +137,8 @@ Disk allocation growth does not guarantee the guest partition and filesystem hav
 
 Both `mounts.host_path` and `mounts.instance_path` must be non-empty. Each target must be unique after path normalization. For example, `/data` and `/data/` refer to the same target. On Multipass 1.17+, `project` and `/home/ubuntu/project` also refer to the same target.
 
+Use forward slashes in `instance_path` for portability. The provider treats backslashes as separators for local Windows daemons and remote daemons reporting a `+win` version. On POSIX daemons a backslash can be part of a filename.
+
 The default local daemon can report a symlinked mount source by its resolved path. The provider recognizes that path during updates and launch recovery. With `server_address` or `MULTIPASS_SERVER_ADDRESS` set, use the canonical source path on the daemon host, including its exact capitalization. Remote source comparisons are case-sensitive even on a Windows client. Symlinks on the Terraform host may point elsewhere.
 
 When the mount configuration changes, the provider checks all configured targets and restores any missing mounts. A retry skips removals that already succeeded and reuses matching mounts. If a target belongs to another source, the update stops and leaves that mount intact. Other mounts, including the primary instance's automatic home mount, stay in place. The provider refuses to unmount a path containing a colon because the CLI can interpret it as a request to unmount every directory on the VM.

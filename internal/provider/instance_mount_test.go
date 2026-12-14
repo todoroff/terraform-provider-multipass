@@ -208,11 +208,13 @@ func TestMountUpdateRestoresMissingManagedTargets(t *testing.T) {
 }
 
 func TestRelativeUnmountUsesDaemonTarget(t *testing.T) {
-	for _, tc := range []struct{ daemon, target string }{
-		{"1.16.1", "project"},
-		{"1.17.0", "/home/ubuntu/project"},
+	for _, tc := range []struct{ daemon, configured, target string }{
+		{"1.16.1", "project", "project"},
+		{"1.17.0", "project", "/home/ubuntu/project"},
 		// A persisted mount created before upgrading the daemon retains its relative key.
-		{"1.17.0", "project"},
+		{"1.17.0", "project", "project"},
+		{"1.16.1+win", "work\\src", "work/src"},
+		{"1.17.0+win", "work\\src", "/home/ubuntu/work/src"},
 	} {
 		t.Run(tc.daemon+"/"+tc.target, func(t *testing.T) {
 			ctx := context.Background()
@@ -221,7 +223,7 @@ func TestRelativeUnmountUsesDaemonTarget(t *testing.T) {
 			s := resourceSchema(r)
 			typ := s.Type().TerraformType(ctx).(tftypes.Object).AttributeTypes["mounts"].(tftypes.List).ElementType
 			values := resizeValues()
-			values["mounts"] = []tftypes.Value{mountValue(typ, "/host", "project")}
+			values["mounts"] = []tftypes.Value{mountValue(typ, "/host", tc.configured)}
 			state := tfsdk.State{Schema: s, Raw: resourceValue(s, values)}
 			resp := resource.UpdateResponse{State: state}
 			r.Update(ctx, resource.UpdateRequest{State: state, Plan: tfsdk.Plan{Schema: s, Raw: resourceValue(s, resizeValues())}}, &resp)
@@ -229,6 +231,19 @@ func TestRelativeUnmountUsesDaemonTarget(t *testing.T) {
 				t.Fatalf("calls=%v diagnostics=%v", c.calls, resp.Diagnostics)
 			}
 		})
+	}
+}
+
+func TestRemoteMountTargetUsesDaemonSeparators(t *testing.T) {
+	for _, tc := range []struct{ client, daemon, configured, want string }{
+		{"1.17.0", "1.17.0+win", "work\\src", "/home/ubuntu/work/src"},
+		{"1.17.0", "1.17.0+win", "\\work\\src", "/work/src"},
+		{"1.17.0+win", "1.17.0", "work\\src", "/home/ubuntu/work\\src"},
+	} {
+		r := &instanceResource{customServer: true, versions: models.VersionInfo{Client: tc.client, Daemon: tc.daemon}}
+		if got := r.mountTarget(tc.configured); got != tc.want {
+			t.Errorf("daemon %s target %q: got %q, want %q", tc.daemon, tc.configured, got, tc.want)
+		}
 	}
 }
 
@@ -625,6 +640,7 @@ func TestDuplicateMountTargets(t *testing.T) {
 		{"same spelling", "1.16.1", "/data", "/data", true},
 		{"trailing slash", "1.16.1", "/data", "/data/", true},
 		{"clean path", "1.17.0", "/data", "/work/../data", true},
+		{"Windows separators", "1.17.0+win", "work\\src", "/home/ubuntu/work/src", true},
 		{"guest home", "1.17.0", "project", "/home/ubuntu/project", true},
 		{"older daemon", "1.16.1", "project", "/home/ubuntu/project", false},
 	} {
