@@ -185,20 +185,29 @@ func (r *instanceResource) sameMountSourceAndMode(reported, configured models.Mo
 	if reported.HostPath == "" || configured.HostPath == "" || reported.ReadOnly != configured.ReadOnly {
 		return false
 	}
-	a, errA := filepath.Abs(reported.HostPath)
-	b, errB := filepath.Abs(configured.HostPath)
-	if errA != nil || errB != nil {
-		return false
-	}
-	if a == b || runtime.GOOS == "windows" && strings.EqualFold(a, b) {
+	if reported.HostPath == configured.HostPath {
 		return true
 	}
-	// Multipass reports the canonical source. Local symlinks are only
-	// evidence of that path when using the default local daemon.
-	if r.customServer {
+	configuredPath, err := filepath.Abs(configured.HostPath)
+	if err != nil {
 		return false
 	}
-	actual, errA := os.Stat(a)
-	source, errB := os.Stat(b)
-	return errA == nil && errB == nil && os.SameFile(actual, source)
+	// The CLI sends an absolute source. With a custom daemon, compare
+	// its report verbatim, without local case folding or symlink resolution.
+	if r.customServer {
+		return reported.HostPath == configuredPath || reported.HostPath == filepath.ToSlash(configuredPath)
+	}
+	reportedPath, err := filepath.Abs(reported.HostPath)
+	if err != nil {
+		return false
+	}
+	if reportedPath == configuredPath || runtime.GOOS == "windows" && strings.EqualFold(reportedPath, configuredPath) {
+		return true
+	}
+	actual, err := os.Stat(reportedPath)
+	if err != nil {
+		return false
+	}
+	source, err := os.Stat(configuredPath)
+	return err == nil && os.SameFile(actual, source)
 }

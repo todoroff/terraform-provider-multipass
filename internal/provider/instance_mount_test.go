@@ -275,6 +275,28 @@ func TestEmptyMountReportRequiresEnabledMounts(t *testing.T) {
 	}
 }
 
+func TestRemoteMountSourceIsCaseSensitive(t *testing.T) {
+	ctx := context.Background()
+	c := newMountUpdateClient(map[string]string{"/work": "/srv/App"})
+	r := &instanceResource{client: c, customServer: true}
+	state := instanceResourceModel{Name: types.StringValue("vm")}
+	config := []mountConfigModel{{
+		HostPath: types.StringValue("/srv/app"), InstancePath: types.StringValue("/work"),
+	}}
+	if err := r.applyMountChanges(ctx, ctx, &state, config); err == nil || len(state.Mounts) != 0 {
+		t.Fatalf("adopted a different remote source: %v, %v", state.Mounts, err)
+	}
+	state.Mounts = config
+	if err := r.applyMountChanges(ctx, ctx, &state, nil); err == nil || len(state.Mounts) != 1 || len(c.calls) != 0 {
+		t.Fatalf("removed a different remote source: %v, %v", c.calls, err)
+	}
+	c.attached["/work"] = "/srv/app"
+	if err := r.applyMountChanges(ctx, ctx, &state, nil); err != nil || len(state.Mounts) != 0 ||
+		!reflect.DeepEqual(c.calls, []string{"unmount vm:/work"}) {
+		t.Fatalf("failed to remove the matching source: %v, %v", c.calls, err)
+	}
+}
+
 func TestMountSourceSymlink(t *testing.T) {
 	dir := t.TempDir()
 	source := filepath.Join(dir, "source")
