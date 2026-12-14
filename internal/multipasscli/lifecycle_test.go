@@ -76,6 +76,24 @@ func TestGetPrimaryReadsClientSetting(t *testing.T) {
 	}
 }
 
+func TestMountsEnabled(t *testing.T) {
+	c, _ := recordingClient(t)
+	for _, tc := range []struct {
+		value            string
+		enabled, invalid bool
+	}{
+		{"true\r\n", true, false}, {"YES", true, false}, {"on", true, false}, {"1", true, false},
+		{"false", false, false}, {"No", false, false}, {"off", false, false}, {"0", false, false},
+		{"", false, true}, {"unknown", false, true},
+	} {
+		t.Setenv("MULTIPASS_TEST_RESPONSES", fmt.Sprintf(`{"get --raw local.privileged-mounts":{"Stdout":%q}}`, tc.value))
+		enabled, err := c.MountsEnabled(context.Background())
+		if enabled != tc.enabled || (err != nil) != tc.invalid {
+			t.Errorf("%q: enabled=%t err=%v", tc.value, enabled, err)
+		}
+	}
+}
+
 func TestUnmountRequiresSpecificTarget(t *testing.T) {
 	c, logPath := recordingClient(t)
 	if err := c.Unmount(context.Background(), "vm", models.Mount{}); err == nil {

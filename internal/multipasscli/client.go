@@ -50,6 +50,7 @@ type Client interface {
 	ListSnapshots(ctx context.Context, instance string) ([]models.Snapshot, error)
 	CreateSnapshot(ctx context.Context, instance, name, comment string) (string, error)
 	DeleteSnapshot(ctx context.Context, instance, name string, purge bool) error
+	MountsEnabled(ctx context.Context) (bool, error)
 	Mount(ctx context.Context, instance string, mount models.Mount) error
 	Unmount(ctx context.Context, instance string, mount models.Mount) error
 	Transfer(ctx context.Context, opts TransferOptions) error
@@ -519,6 +520,22 @@ func (c *client) DeleteSnapshot(ctx context.Context, instance, name string, purg
 		return err
 	}
 	return nil
+}
+
+func (c *client) MountsEnabled(ctx context.Context) (bool, error) {
+	out, err := c.run(ctx, "get", "--raw", "local.privileged-mounts")
+	if err != nil {
+		return false, err
+	}
+	value := strings.TrimSpace(ansiRegex.ReplaceAllString(string(out), ""))
+	switch strings.ToLower(value) {
+	case "true", "on", "yes", "1":
+		return true, nil
+	case "false", "off", "no", "0":
+		return false, nil
+	default:
+		return false, fmt.Errorf("invalid local.privileged-mounts setting %q", value)
+	}
 }
 
 func (c *client) Mount(ctx context.Context, instance string, mount models.Mount) error {

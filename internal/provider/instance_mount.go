@@ -41,6 +41,28 @@ func (r *instanceResource) recoverLaunchMounts(ctx context.Context, state *insta
 	return r.applyMountChanges(ctx, state, nil, requested)
 }
 
+func (r *instanceResource) inspectMounts(ctx context.Context, name string) (map[string]models.Mount, error) {
+	instance, err := r.client.GetInstance(ctx, name)
+	if err != nil {
+		return nil, fmt.Errorf("inspecting mounts on %q: %w", name, err)
+	}
+	// With privileged mounts disabled, info hides even persisted definitions.
+	if len(instance.Mounts) == 0 {
+		enabled, err := r.client.MountsEnabled(ctx)
+		if err != nil {
+			return nil, fmt.Errorf("checking local.privileged-mounts: %w", err)
+		}
+		if !enabled {
+			return nil, fmt.Errorf("cannot verify mounts on %q while local.privileged-mounts is disabled", name)
+		}
+	}
+	attached := make(map[string]models.Mount, len(instance.Mounts))
+	for _, mount := range instance.Mounts {
+		attached[r.mountTarget(mount.InstancePath)] = mount
+	}
+	return attached, nil
+}
+
 // A timed-out CLI command may already have taken effect. Check the live
 // targets before retrying and record each confirmed change in partial state.
 func (r *instanceResource) applyMountChanges(ctx context.Context, state *instanceResourceModel, remove, add []mountConfigModel) error {
@@ -48,13 +70,9 @@ func (r *instanceResource) applyMountChanges(ctx context.Context, state *instanc
 		return nil
 	}
 	name := state.Name.ValueString()
-	instance, err := r.client.GetInstance(ctx, name)
+	attached, err := r.inspectMounts(ctx, name)
 	if err != nil {
-		return fmt.Errorf("inspecting mounts on %q: %w", name, err)
-	}
-	attached := make(map[string]models.Mount, len(instance.Mounts))
-	for _, mount := range instance.Mounts {
-		attached[r.mountTarget(mount.InstancePath)] = mount
+		return err
 	}
 	replacements := make(map[string]models.Mount, len(add))
 	for _, config := range add {

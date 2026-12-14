@@ -20,9 +20,15 @@ import (
 
 type auditMountClient struct {
 	*testClient
-	calls     []string
-	attached  map[string]string
-	failAfter string
+	calls      []string
+	attached   map[string]string
+	failAfter  string
+	disabled   bool
+	settingErr error
+}
+
+func (c *auditMountClient) MountsEnabled(context.Context) (bool, error) {
+	return !c.disabled, c.settingErr
 }
 
 func newMountUpdateClient(attached map[string]string) *auditMountClient {
@@ -175,6 +181,49 @@ func TestRelativeUnmountUsesDaemonTarget(t *testing.T) {
 			r.Update(ctx, resource.UpdateRequest{State: state, Plan: tfsdk.Plan{Schema: s, Raw: resourceValue(s, resizeValues())}}, &resp)
 			if resp.Diagnostics.HasError() || !reflect.DeepEqual(c.calls, []string{"unmount vm:" + tc.target}) {
 				t.Fatalf("calls=%v diagnostics=%v", c.calls, resp.Diagnostics)
+			}
+		})
+	}
+}
+
+func TestEmptyMountReportRequiresEnabledMounts(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		disabled bool
+		err      error
+	}{
+		{"disabled", true, nil},
+		{"unreadable", false, errors.New("setting unavailable")},
+		{"confirmed absent", false, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			c := newMountUpdateClient(map[string]string{})
+			c.disabled, c.settingErr = tc.disabled, tc.err
+			r := &instanceResource{client: c, commandTimeout: time.Second}
+			s := resourceSchema(r)
+			typ := s.Type().TerraformType(ctx).(tftypes.Object).AttributeTypes["mounts"].(tftypes.List).ElementType
+			values := resizeValues()
+			values["mounts"] = []tftypes.Value{mountValue(typ, "/host", "/data")}
+			state := tfsdk.State{Schema: s, Raw: resourceValue(s, values)}
+			plan := tfsdk.Plan{Schema: s, Raw: resourceValue(s, resizeValues())}
+			resp := resource.UpdateResponse{State: state}
+			r.Update(ctx, resource.UpdateRequest{State: state, Plan: plan}, &resp)
+			blocked := tc.disabled || tc.err != nil
+			var got instanceResourceModel
+			if resp.Diagnostics.HasError() != blocked || len(c.calls) != 0 || resp.State.Get(ctx, &got).HasError() ||
+				(blocked && !resp.State.Raw.Equal(state.Raw)) || (!blocked && len(got.Mounts) != 0) {
+				t.Fatalf("calls=%v mounts=%v diagnostics=%v", c.calls, got.Mounts, resp.Diagnostics)
+			}
+			if blocked {
+				// Once the setting is readable and enabled the original mount reappears.
+				c.disabled, c.settingErr = false, nil
+				c.attached["/data"] = "/host"
+				retry := resource.UpdateResponse{State: resp.State}
+				r.Update(ctx, resource.UpdateRequest{State: resp.State, Plan: plan}, &retry)
+				if retry.Diagnostics.HasError() || !reflect.DeepEqual(c.calls, []string{"unmount vm:/data"}) {
+					t.Fatalf("retry calls=%v diagnostics=%v", c.calls, retry.Diagnostics)
+				}
 			}
 		})
 	}
