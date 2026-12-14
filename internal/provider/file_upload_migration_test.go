@@ -58,7 +58,7 @@ func (c *stoppedUploadClient) GetInstance(context.Context, string) (*models.Inst
 }
 
 func TestDeferredFileUploadUpdate(t *testing.T) {
-	for _, change := range []string{"renamed source", "inline content"} {
+	for _, change := range []string{"hash only", "renamed source", "inline content"} {
 		t.Run(change, func(t *testing.T) {
 			ctx := context.Background()
 			client := &uploadOwnershipClient{paths: map[string]string{

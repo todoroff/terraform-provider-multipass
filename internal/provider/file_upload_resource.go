@@ -177,31 +177,31 @@ func (r *fileUploadResource) ModifyPlan(ctx context.Context, req resource.Modify
 	if plan.Source.IsUnknown() || plan.Content.IsUnknown() || plan.Recursive.IsUnknown() {
 		// Upstream resources can supply file inputs during apply. Explicitly
 		// clear any hash copied from prior state by UseStateForUnknown.
-		resp.Diagnostics.Append(resp.Plan.SetAttribute(ctx, path.Root("content_hash"), types.StringUnknown())...)
-		return
+		plan.ContentHash = types.StringUnknown()
+	} else {
+		hashValue, diags := r.computeHash(&plan)
+		resp.Diagnostics.Append(diags...)
+		if resp.Diagnostics.HasError() {
+			return
+		}
+		plan.ContentHash = types.StringValue(hashValue)
 	}
 
-	if plan.Source.IsNull() && plan.Content.IsNull() {
-		resp.Diagnostics.AddError("Missing file inputs", "Provide either `source` or `content`.")
-		return
-	}
-
-	hashValue, diags := r.computeHash(&plan)
-	resp.Diagnostics.Append(diags...)
-	if resp.Diagnostics.HasError() {
-		return
-	}
-
-	plan.ContentHash = types.StringValue(hashValue)
 	if !req.State.Raw.IsNull() {
 		var state fileUploadResourceModel
 		resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
 		if resp.Diagnostics.HasError() {
 			return
 		}
-		if legacyRecursiveUpload(&state) && !plan.ContentHash.Equal(state.ContentHash) {
-			plan.ResolvedDestination = types.StringUnknown()
-			plan.Directory = types.BoolUnknown()
+		// A local edit can be the first change in the plan. The framework
+		// hasn't marked ownership deferred during refresh as unknown yet.
+		if !plan.ContentHash.Equal(state.ContentHash) || !req.Plan.Raw.Equal(req.State.Raw) {
+			if !hasStringValue(state.ResolvedDestination) {
+				plan.ResolvedDestination = types.StringUnknown()
+			}
+			if state.Directory.IsNull() {
+				plan.Directory = types.BoolUnknown()
+			}
 		}
 	}
 	resp.Diagnostics.Append(resp.Plan.Set(ctx, &plan)...)
