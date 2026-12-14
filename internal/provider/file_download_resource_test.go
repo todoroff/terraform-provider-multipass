@@ -320,16 +320,34 @@ func TestFileDownloadProtectExistingPayload(t *testing.T) {
 			if !planned.Equal(next) {
 				t.Errorf("protection change should keep the prior hash and destination: %s", planned)
 			}
-			update := resource.UpdateResponse{State: tfsdk.State{Schema: s}}
-			r.Update(ctx, resource.UpdateRequest{
+			req := resource.UpdateRequest{
 				State: tfsdk.State{Schema: s, Raw: prior}, Plan: tfsdk.Plan{Schema: s, Raw: planned},
-			}, &update)
+			}
+			update := resource.UpdateResponse{State: req.State}
+			r.Update(ctx, req, &update)
 			if update.Diagnostics.HasError() || !update.State.Raw.Equal(next) {
 				t.Fatalf("expected protected download in state: %v %s", update.Diagnostics, update.State.Raw)
 			}
 			if data, err := os.ReadFile(file); err != nil || string(data) != "original" {
 				t.Fatalf("download changed: %q %v", data, err)
 			}
+
+			t.Run("missing after planning", func(t *testing.T) {
+				// For a single file the configured destination directory still exists.
+				if err := os.Rename(owned, filepath.Join(t.TempDir(), "moved")); err != nil {
+					t.Fatal(err)
+				}
+				missing := resource.UpdateResponse{State: req.State}
+				r.Update(ctx, req, &missing)
+				if !missing.Diagnostics.HasError() || !strings.Contains(missing.Diagnostics.Errors()[0].Detail(), "plan") || !missing.State.Raw.Equal(prior) {
+					t.Fatalf("expected a fresh plan to be required without changing state: %v %s", missing.Diagnostics, missing.State.Raw)
+				}
+				read := resource.ReadResponse{State: missing.State}
+				r.Read(ctx, resource.ReadRequest{State: missing.State}, &read)
+				if read.Diagnostics.HasError() || !read.State.Raw.IsNull() {
+					t.Fatalf("next refresh should allow recreation: %v %s", read.Diagnostics, read.State.Raw)
+				}
+			})
 		})
 	}
 }

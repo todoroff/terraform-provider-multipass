@@ -264,6 +264,19 @@ func (r *fileDownloadResource) Update(ctx context.Context, req resource.UpdateRe
 		return
 	}
 	if plan.retainProtectedDownload(state) {
+		// The saved plan promises the previous hash. A new download may differ.
+		dest, err := downloadedPath(&state)
+		if err != nil {
+			resp.Diagnostics.AddError("Invalid destination", err.Error())
+			return
+		}
+		if _, err := os.Stat(dest); os.IsNotExist(err) {
+			resp.Diagnostics.AddError("Protected download missing", fmt.Sprintf("The local download at %q is missing. Run Terraform plan again to schedule a fresh download.", dest))
+			return
+		} else if err != nil {
+			resp.Diagnostics.AddError("Failed to inspect destination", err.Error())
+			return
+		}
 		resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
 		return
 	}

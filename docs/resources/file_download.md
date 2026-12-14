@@ -57,6 +57,7 @@ resource "multipass_file_download" "logs" {
 * Refresh checks the local download. If the source instance disappears, Terraform still tracks the downloaded file or directory and can remove it on destroy. If the local download disappears, the next apply downloads it again.
 * Destroying a file download removes only the downloaded file, including when `destination` is an existing directory. Other files in that directory are preserved. A recursive download owns and removes its destination directory.
 * Setting `overwrite = false` on an existing download preserves its contents, hash and resolved path. With overwrite disabled, changes to `create_parents` or `timeouts` also leave the payload in place. Switching back to `overwrite = true` downloads the payload again.
+* If a protected download disappears between planning and applying an update, the update stops. Run a fresh plan to schedule a new download.
 * Changing `triggers` replaces the resource, even with overwrite disabled. To force a fresh download without changing configuration, use `terraform apply -replace=multipass_file_download.example`.
 
 On Linux/macOS, downloads stage under the Terraform user's home directory so the Multipass CLI and provider share the same path, including with Snap confinement. Staging is removed after the transfer; allow space for the downloaded payload there.
