@@ -3,6 +3,7 @@ package provider
 import (
 	"context"
 	"errors"
+	"os"
 	"path/filepath"
 	"reflect"
 	"testing"
@@ -176,6 +177,46 @@ func TestRelativeUnmountUsesDaemonTarget(t *testing.T) {
 				t.Fatalf("calls=%v diagnostics=%v", c.calls, resp.Diagnostics)
 			}
 		})
+	}
+}
+
+func TestMountSourceSymlink(t *testing.T) {
+	dir := t.TempDir()
+	source := filepath.Join(dir, "source")
+	if err := os.Mkdir(source, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(dir, "link")
+	if err := os.Symlink(source, link); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+	reported, err := filepath.EvalSymlinks(source)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	c := newMountUpdateClient(map[string]string{"/project": reported})
+	r := &instanceResource{client: c, commandTimeout: time.Second}
+	s := resourceSchema(r)
+	typ := s.Type().TerraformType(ctx).(tftypes.Object).AttributeTypes["mounts"].(tftypes.List).ElementType
+	values := resizeValues()
+	values["mounts"] = []tftypes.Value{mountValue(typ, link, "/project")}
+	state := tfsdk.State{Schema: s, Raw: resourceValue(s, values)}
+	var model instanceResourceModel
+	if d := state.Get(ctx, &model); d.HasError() {
+		t.Fatal(d)
+	}
+	remote := &instanceResource{customServer: true}
+	if remote.sameMountSourceAndMode(models.Mount{HostPath: reported}, mountConfigToModel(model.Mounts[0])) {
+		t.Fatal("local symlinks must not establish ownership on a remote daemon")
+	}
+	if err := r.recoverLaunchMounts(ctx, &model); err != nil || len(model.Mounts) != 1 || len(c.calls) != 0 {
+		t.Fatalf("recovery rejected existing mount: %v %v", c.calls, err)
+	}
+	resp := resource.UpdateResponse{State: state}
+	r.Update(ctx, resource.UpdateRequest{State: state, Plan: tfsdk.Plan{Schema: s, Raw: resourceValue(s, resizeValues())}}, &resp)
+	if resp.Diagnostics.HasError() || !reflect.DeepEqual(c.calls, []string{"unmount vm:/project"}) {
+		t.Fatalf("calls=%v diagnostics=%v", c.calls, resp.Diagnostics)
 	}
 }
 

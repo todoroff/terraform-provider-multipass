@@ -3,6 +3,7 @@ package provider
 import (
 	"context"
 	"fmt"
+	"os"
 	"path/filepath"
 	"runtime"
 	"slices"
@@ -65,8 +66,8 @@ func (r *instanceResource) applyMountChanges(ctx context.Context, state *instanc
 		target := r.mountTarget(mount.InstancePath)
 		// If the old source is gone or the replacement is already in place,
 		// retire the old state entry without touching the guest.
-		if existing, ok := attached[target]; ok && !sameMountSourceAndMode(existing, replacements[target]) {
-			if !sameMountSourceAndMode(existing, mount) {
+		if existing, ok := attached[target]; ok && !r.sameMountSourceAndMode(existing, replacements[target]) {
+			if !r.sameMountSourceAndMode(existing, mount) {
 				return fmt.Errorf("refusing to unmount %q on %q: it now belongs to %q", target, name, existing.HostPath)
 			}
 			// A daemon upgrade can leave the original relative key in its mount table.
@@ -83,7 +84,7 @@ func (r *instanceResource) applyMountChanges(ctx context.Context, state *instanc
 		mount := mountConfigToModel(config)
 		target := r.mountTarget(mount.InstancePath)
 		if existing, ok := attached[target]; ok {
-			if !sameMountSourceAndMode(existing, mount) {
+			if !r.sameMountSourceAndMode(existing, mount) {
 				return fmt.Errorf("mount target %q on %q is already in use by %q", target, name, existing.HostPath)
 			}
 		} else {
@@ -97,11 +98,24 @@ func (r *instanceResource) applyMountChanges(ctx context.Context, state *instanc
 	return nil
 }
 
-func sameMountSourceAndMode(reported, configured models.Mount) bool {
+func (r *instanceResource) sameMountSourceAndMode(reported, configured models.Mount) bool {
 	if reported.HostPath == "" || configured.HostPath == "" || reported.ReadOnly != configured.ReadOnly {
 		return false
 	}
 	a, errA := filepath.Abs(reported.HostPath)
 	b, errB := filepath.Abs(configured.HostPath)
-	return errA == nil && errB == nil && (a == b || runtime.GOOS == "windows" && strings.EqualFold(a, b))
+	if errA != nil || errB != nil {
+		return false
+	}
+	if a == b || runtime.GOOS == "windows" && strings.EqualFold(a, b) {
+		return true
+	}
+	// Multipass reports the canonical source. Local symlinks are only
+	// evidence of that path when using the default local daemon.
+	if r.customServer {
+		return false
+	}
+	actual, errA := os.Stat(a)
+	source, errB := os.Stat(b)
+	return errA == nil && errB == nil && os.SameFile(actual, source)
 }

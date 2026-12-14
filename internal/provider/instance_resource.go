@@ -49,6 +49,7 @@ func NewInstanceResource() resource.Resource {
 type instanceResource struct {
 	versions       models.VersionInfo
 	client         multipasscli.Client
+	customServer   bool
 	defaultImage   string
 	commandTimeout time.Duration
 }
@@ -260,6 +261,7 @@ func (r *instanceResource) Configure(_ context.Context, req resource.ConfigureRe
 
 	data := req.ProviderData.(providerData)
 	r.client = data.client
+	r.customServer = data.customServer
 	r.versions = data.versions
 	r.defaultImage = data.defaultImage
 	r.commandTimeout = data.commandTimeout

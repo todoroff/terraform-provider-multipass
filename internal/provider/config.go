@@ -26,6 +26,7 @@ type providerConfig struct {
 type providerData struct {
 	versions       models.VersionInfo
 	client         multipasscli.Client
+	customServer   bool
 	defaultImage   string
 	hostOS         string
 	commandTimeout time.Duration

@@ -3,6 +3,7 @@ package provider
 import (
 	"context"
 	"fmt"
+	"os"
 	"regexp"
 	"runtime"
 	"sync"
@@ -166,6 +167,7 @@ func (p *MultipassProvider) Configure(ctx context.Context, req provider.Configur
 	resp.ResourceData = providerData{
 		versions:       ver,
 		client:         client,
+		customServer:   cfg.ServerAddress != "" || os.Getenv("MULTIPASS_SERVER_ADDRESS") != "",
 		defaultImage:   cfg.DefaultImage,
 		hostOS:         p.hostOS,
 		commandTimeout: time.Duration(cfg.CommandTimeout) * time.Second,
