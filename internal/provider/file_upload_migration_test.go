@@ -320,28 +320,47 @@ func TestRecordedRelativeDirectoryUpgrade(t *testing.T) {
 }
 
 func TestLegacyAbsoluteDirectoryImport(t *testing.T) {
-	for _, mode := range []string{"running", "deferred"} {
-		t.Run(mode, func(t *testing.T) {
+	for _, tc := range []struct {
+		name                                string
+		via231, child, stopped, skipRefresh bool
+	}{
+		{name: "running"},
+		{name: "deferred", stopped: true},
+		{name: "via 2.3.1", via231: true},
+		{name: "via 2.3.1 with existing child", via231: true, child: true},
+		{name: "via 2.3.1 deferred", via231: true, stopped: true},
+		{name: "via 2.3.1 without refresh", via231: true, skipRefresh: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			ctx := context.Background()
+			const child = "/srv/app/stream_output.dat"
 			client := &uploadOwnershipClient{paths: map[string]string{
 				"/srv/app": "directory", "/srv/app/keep": "original",
 			}}
+			if tc.child {
+				client.paths[child] = "unrelated"
+			}
 			r := &fileUploadResource{client: client, commandTimeout: time.Second}
 			s := resourceSchema(r)
 			// A 2.1 import recorded the exact guest path only in destination.
-			state := tfsdk.State{Schema: s, Raw: resourceValue(s, map[string]any{
-				"id": "vm:/srv/app", "instance": "vm", "destination": "/srv/app",
-			})}
-			if mode == "deferred" {
+			values := map[string]any{"id": "vm:/srv/app", "instance": "vm", "destination": "/srv/app"}
+			if tc.via231 {
+				// A refresh-only apply guessed an inline upload despite the absent payload.
+				values["resolved_destination"], values["directory"] = child, false
+			}
+			state := tfsdk.State{Schema: s, Raw: resourceValue(s, values)}
+			if tc.stopped {
 				r.client = &stoppedUploadClient{client}
 			}
 			read := resource.ReadResponse{State: state}
-			r.Read(ctx, resource.ReadRequest{State: state}, &read)
+			if !tc.skipRefresh {
+				r.Read(ctx, resource.ReadRequest{State: state}, &read)
+			}
 			var model fileUploadResourceModel
 			if read.Diagnostics.HasError() || read.State.Raw.IsNull() || read.State.Get(ctx, &model).HasError() {
 				t.Fatalf("refresh lost the imported directory: %s %v", read.State.Raw, read.Diagnostics)
 			}
-			if mode == "running" {
+			if !tc.stopped && !tc.skipRefresh {
 				if model.ResolvedDestination.ValueString() != "/srv/app" || !model.Directory.ValueBool() {
 					t.Fatalf("wrong import ownership: %s", read.State.Raw)
 				}
@@ -350,17 +369,77 @@ func TestLegacyAbsoluteDirectoryImport(t *testing.T) {
 			}
 
 			r.client = client
-			plan := planUploadUpdate(t, read.State, map[string]any{
+			inputs := map[string]any{
 				"instance": "vm", "destination": "/srv/app", "source": t.TempDir(), "recursive": true,
-			})
+			}
+			plan := planUploadUpdate(t, read.State, inputs)
+			if plan.Get(ctx, &model).HasError() ||
+				(!model.ResolvedDestination.IsUnknown() && model.ResolvedDestination.ValueString() != "/srv/app") ||
+				(!model.Directory.IsUnknown() && !model.Directory.ValueBool()) {
+				t.Fatalf("plan retained the guessed child: %s", plan.Raw)
+			}
 			update := resource.UpdateResponse{State: read.State}
 			r.Update(ctx, resource.UpdateRequest{State: read.State, Plan: plan}, &update)
 			if update.Diagnostics.HasError() || update.State.Get(ctx, &model).HasError() ||
 				model.ResolvedDestination.ValueString() != "/srv/app" || !model.Directory.ValueBool() ||
-				client.paths["/srv/app/payload"] != "uploaded" || client.paths["/srv/app/keep"] != "original" {
+				client.paths["/srv/app/payload"] != "uploaded" || client.paths["/srv/app/keep"] != "original" ||
+				(tc.child && client.paths[child] != "unrelated") {
 				t.Fatalf("update did not merge into the imported directory: %v %v", client.paths, update.Diagnostics)
 			}
+			if next := planUploadUpdate(t, update.State, inputs); !next.Raw.Equal(update.State.Raw) {
+				t.Fatalf("unexpected second update: %s", next.Raw)
+			}
 		})
+	}
+}
+
+func TestLegacyDirectoryImportWithGuessedChildOnDestroy(t *testing.T) {
+	ctx := context.Background()
+	client := &uploadOwnershipClient{paths: map[string]string{
+		"/srv/app": "directory", "/srv/app/stream_output.dat": "old", "/srv/keep": "unrelated",
+	}}
+	r := &fileUploadResource{client: client}
+	s := resourceSchema(r)
+	state := tfsdk.State{Schema: s, Raw: resourceValue(s, map[string]any{
+		"id": "vm:/srv/app", "instance": "vm", "destination": "/srv/app",
+		"resolved_destination": "/srv/app/stream_output.dat", "directory": false,
+	})}
+	// Destroy can run without a preceding refresh.
+	del := resource.DeleteResponse{State: state}
+	r.Delete(ctx, resource.DeleteRequest{State: state}, &del)
+	if del.Diagnostics.HasError() || !reflect.DeepEqual(client.paths, map[string]string{"/srv/keep": "unrelated"}) {
+		t.Fatalf("destroy did not target the imported directory: %v %v", client.paths, del.Diagnostics)
+	}
+}
+
+func TestLegacyRelativeDirectoryImportWithGuessedChild(t *testing.T) {
+	ctx := context.Background()
+	const home = "/srv/guest user/app"
+	client := &uploadOwnershipClient{paths: map[string]string{
+		"/mnt/project/app": "directory", home: "directory", home + "/payload": "unrelated",
+	}}
+	r := &fileUploadResource{client: client, commandTimeout: time.Second}
+	s := resourceSchema(r)
+	state := tfsdk.State{Schema: s, Raw: resourceValue(s, map[string]any{
+		"id": "vm:app", "instance": "vm", "destination": "app",
+		"resolved_destination": "app/stream_output.dat", "directory": false,
+	})}
+	plan := planUploadUpdate(t, state, map[string]any{
+		"instance": "vm", "destination": "app", "source": t.TempDir(), "recursive": true,
+	})
+	update := resource.UpdateResponse{State: state}
+	r.Update(ctx, resource.UpdateRequest{State: state, Plan: plan}, &update)
+	if !update.Diagnostics.HasError() || client.paths[home+"/payload"] != "unrelated" {
+		t.Fatalf("adopted an ambiguous relative directory: %v %v", client.paths, update.Diagnostics)
+	}
+	delete(client.paths, home)
+	delete(client.paths, home+"/payload")
+	update = resource.UpdateResponse{State: state}
+	r.Update(ctx, resource.UpdateRequest{State: state, Plan: plan}, &update)
+	var model fileUploadResourceModel
+	if update.Diagnostics.HasError() || update.State.Get(ctx, &model).HasError() ||
+		model.ResolvedDestination.ValueString() != home || client.paths[home+"/payload"] != "uploaded" {
+		t.Fatalf("wrong relative import root: %v %v", client.paths, update.Diagnostics)
 	}
 }
 
