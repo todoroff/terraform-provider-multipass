@@ -8,8 +8,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/hashicorp/terraform-plugin-framework/providerserver"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
+	"github.com/hashicorp/terraform-plugin-go/tfprotov6"
 	"github.com/hashicorp/terraform-plugin-go/tftypes"
 	"github.com/todoroff/terraform-provider-multipass/internal/models"
 	"github.com/todoroff/terraform-provider-multipass/internal/multipasscli"
@@ -272,5 +274,57 @@ func TestMountUpdateProtectsConflictingSource(t *testing.T) {
 	if retry.Diagnostics.HasError() || len(c.calls) != 0 || retry.State.Get(ctx, &got).HasError() ||
 		len(got.Mounts) != 1 || got.Mounts[0].HostPath.ValueString() != "/manual" {
 		t.Fatalf("calls=%v state=%v diagnostics=%v", c.calls, got.Mounts, retry.Diagnostics)
+	}
+}
+
+func TestEmptyMountPathsRejectedBeforeMutation(t *testing.T) {
+	for _, tc := range []struct{ field, host, target string }{
+		{"host_path", "", "/data"},
+		{"instance_path", "/host", ""},
+	} {
+		t.Run(tc.field, func(t *testing.T) {
+			ctx := context.Background()
+			c := newMountUpdateClient(map[string]string{"/data": "/host"})
+			launched := false
+			c.launchInstance = func(context.Context, models.LaunchOptions) error {
+				launched = true
+				return nil
+			}
+			c.listInstances = func(context.Context, bool) ([]models.Instance, error) {
+				return nil, nil
+			}
+			r := &instanceResource{client: c, commandTimeout: time.Second}
+			s := resourceSchema(r)
+			typ := s.Type().TerraformType(ctx).(tftypes.Object).AttributeTypes["mounts"].(tftypes.List).ElementType
+			values := map[string]any{"name": "vm", "networks": []tftypes.Value{}, "mounts": []tftypes.Value{mountValue(typ, tc.host, tc.target)}}
+			config := resourceValue(s, values)
+			server := providerserver.NewProtocol6(New("test")())()
+			v, err := server.ValidateResourceConfig(ctx, &tfprotov6.ValidateResourceConfigRequest{TypeName: "multipass_instance", Config: dynamicValue(t, config)})
+			if err != nil {
+				t.Fatal(err)
+			}
+			found := false
+			for _, d := range v.Diagnostics {
+				found = found || d.Severity == tfprotov6.DiagnosticSeverityError
+			}
+			if !found {
+				t.Error("configuration accepted empty path")
+			}
+			// A path may be unknown at validation and resolve to an empty string at apply.
+			create := resource.CreateResponse{State: tfsdk.State{Schema: s}}
+			r.Create(ctx, resource.CreateRequest{Plan: tfsdk.Plan{Schema: s, Raw: config}}, &create)
+			if !create.Diagnostics.HasError() || launched {
+				t.Errorf("launched=%t diagnostics=%v", launched, create.Diagnostics)
+			}
+			prior := resizeValues()
+			prior["mounts"] = []tftypes.Value{mountValue(typ, "/host", "/data")}
+			state := tfsdk.State{Schema: s, Raw: resourceValue(s, prior)}
+			prior["mounts"] = values["mounts"]
+			update := resource.UpdateResponse{State: state}
+			r.Update(ctx, resource.UpdateRequest{State: state, Plan: tfsdk.Plan{Schema: s, Raw: resourceValue(s, prior)}}, &update)
+			if !update.Diagnostics.HasError() || len(c.calls) != 0 || !update.State.Raw.Equal(state.Raw) {
+				t.Fatalf("calls=%v diagnostics=%v", c.calls, update.Diagnostics)
+			}
+		})
 	}
 }

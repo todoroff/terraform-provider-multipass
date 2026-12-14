@@ -228,10 +228,12 @@ func (r *instanceResource) Schema(ctx context.Context, _ resource.SchemaRequest,
 				NestedObject: schema.NestedBlockObject{
 					Attributes: map[string]schema.Attribute{
 						"host_path": schema.StringAttribute{
-							Required: true,
+							Required:   true,
+							Validators: []validator.String{stringvalidator.LengthAtLeast(1)},
 						},
 						"instance_path": schema.StringAttribute{
-							Required: true,
+							Required:   true,
+							Validators: []validator.String{stringvalidator.LengthAtLeast(1)},
 						},
 						"read_only": schema.BoolAttribute{
 							Optional:    true,
@@ -276,6 +278,10 @@ func (r *instanceResource) Create(ctx context.Context, req resource.CreateReques
 	}
 	if !hasStringValue(plan.Name) {
 		resp.Diagnostics.AddAttributeError(path.Root("name"), "Invalid instance name", "Instance name must be known and non-empty before launch.")
+		return
+	}
+	resp.Diagnostics.Append(validateMounts(plan.Mounts)...)
+	if resp.Diagnostics.HasError() {
 		return
 	}
 	if !plan.Zone.IsNull() && !plan.Zone.IsUnknown() {
@@ -605,14 +611,9 @@ func (r *instanceResource) Update(ctx context.Context, req resource.UpdateReques
 	if resp.Diagnostics.HasError() {
 		return
 	}
-	// A value that was unknown during validation can resolve to true at
-	// apply time. Reject it before unmounting the existing configuration.
-	for i, mount := range plan.Mounts {
-		if mount.ReadOnly.ValueBool() {
-			resp.Diagnostics.AddAttributeError(path.Root("mounts").AtListIndex(i).AtName("read_only"),
-				"Unsupported read-only mount", "The Multipass CLI does not support read-only mounts. Set read_only to false or omit it.")
-			return
-		}
+	resp.Diagnostics.Append(validateMounts(plan.Mounts)...)
+	if resp.Diagnostics.HasError() {
+		return
 	}
 
 	updateTimeout, diags := plan.Timeouts.Update(ctx, r.commandTimeout)
@@ -855,14 +856,7 @@ func expandNetworkAttachments(configs []networkConfigModel) []models.NetworkAtta
 func expandMounts(configs []mountConfigModel) []models.Mount {
 	result := make([]models.Mount, 0, len(configs))
 	for _, m := range configs {
-		if m.HostPath.ValueString() == "" || m.InstancePath.ValueString() == "" {
-			continue
-		}
-		result = append(result, models.Mount{
-			HostPath:     m.HostPath.ValueString(),
-			InstancePath: m.InstancePath.ValueString(),
-			ReadOnly:     m.ReadOnly.ValueBool(),
-		})
+		result = append(result, mountConfigToModel(m))
 	}
 	return result
 }

@@ -8,8 +8,29 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/hashicorp/terraform-plugin-framework/diag"
+	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/todoroff/terraform-provider-multipass/internal/models"
 )
+
+// Configuration validators defer unknown values. Check the resolved plan
+// before launching a VM or changing any existing VM settings.
+func validateMounts(mounts []mountConfigModel) diag.Diagnostics {
+	var diags diag.Diagnostics
+	for i, mount := range mounts {
+		p := path.Root("mounts").AtListIndex(i)
+		if !hasStringValue(mount.HostPath) {
+			diags.AddAttributeError(p.AtName("host_path"), "Invalid mount source", "The host path must be known and non-empty.")
+		}
+		if !hasStringValue(mount.InstancePath) {
+			diags.AddAttributeError(p.AtName("instance_path"), "Invalid mount target", "The instance path must be known and non-empty.")
+		}
+		if mount.ReadOnly.ValueBool() {
+			diags.AddAttributeError(p.AtName("read_only"), "Unsupported read-only mount", "The Multipass CLI does not support read-only mounts. Set read_only to false or omit it.")
+		}
+	}
+	return diags
+}
 
 // Multipass attaches launch mounts in the client after the daemon creates
 // the VM. An interrupted launch may have attached only some of them.
