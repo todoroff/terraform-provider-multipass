@@ -188,6 +188,49 @@ func TestUploadLegacyOwnershipAndImport(t *testing.T) {
 	}
 }
 
+func TestUploadRefreshDefersGuestChecksUntilRunning(t *testing.T) {
+	ctx := context.Background()
+	for _, status := range []string{"Stopped", "Suspended", "Unavailable", "Starting"} {
+		for _, kind := range []string{"legacy", "imported", "recorded"} {
+			t.Run(status+"/"+kind, func(t *testing.T) {
+				c := &testClient{
+					getInstance: func(_ context.Context, name string) (*models.Instance, error) {
+						return &models.Instance{Name: name, State: status}, nil
+					},
+					execCapture: func(context.Context, string, []string) ([]byte, error) {
+						t.Fatal("refresh must not run a guest command on an inactive VM")
+						return nil, nil
+					},
+				}
+				r := &fileUploadResource{client: c}
+				s := resourceSchema(r)
+				values := map[string]any{"id": "vm:/shared/file", "instance": "vm", "destination": "/shared/file", "source": "file"}
+				if kind == "recorded" {
+					values["resolved_destination"] = "/shared/file"
+					values["directory"] = false
+				}
+				state := tfsdk.State{Schema: s, Raw: resourceValue(s, values)}
+				if kind == "imported" {
+					imp := resource.ImportStateResponse{State: tfsdk.State{Schema: s, Raw: resourceValue(s, nil)}}
+					r.ImportState(ctx, resource.ImportStateRequest{ID: "vm:/shared/file"}, &imp)
+					if imp.Diagnostics.HasError() {
+						t.Fatal(imp.Diagnostics)
+					}
+					state = imp.State
+				}
+				read := resource.ReadResponse{State: state}
+				r.Read(ctx, resource.ReadRequest{State: state}, &read)
+				if read.Diagnostics.HasError() || !read.State.Raw.Equal(state.Raw) {
+					t.Fatalf("refresh altered ownership: %s %v", read.State.Raw, read.Diagnostics)
+				}
+				if kind != "recorded" && read.Diagnostics.WarningsCount() != 1 {
+					t.Fatalf("expected a deferred ownership warning, got %v", read.Diagnostics)
+				}
+			})
+		}
+	}
+}
+
 func TestUploadDirectoryRetainsRenamedRoot(t *testing.T) {
 	c := &uploadOwnershipClient{paths: map[string]string{"/shared": "directory", "/shared/keep": "unrelated"}}
 	r := &fileUploadResource{client: c}

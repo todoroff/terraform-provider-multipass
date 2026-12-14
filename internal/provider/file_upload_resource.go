@@ -261,7 +261,8 @@ func (r *fileUploadResource) Read(ctx context.Context, req resource.ReadRequest,
 		return
 	}
 
-	if _, err := r.client.GetInstance(ctx, state.Instance.ValueString()); err != nil {
+	instance, err := r.client.GetInstance(ctx, state.Instance.ValueString())
+	if err != nil {
 		if errors.Is(err, multipasscli.ErrNotFound) {
 			resp.State.RemoveResource(ctx)
 			return
@@ -273,6 +274,11 @@ func (r *fileUploadResource) Read(ctx context.Context, req resource.ReadRequest,
 	if legacyRecursiveUpload(&state) {
 		upgradeLegacyUploadHash(&state)
 		resp.Diagnostics.AddWarning("Legacy upload ownership is unknown", "This upload remains usable without re-import. Until a successful update records its exact destination, destroying it retains the remote files because the old state cannot identify the owned directory safely.")
+	} else if !strings.EqualFold(instance.State, "Running") {
+		// Multipass exec can start an idle instance, even for a read-only check.
+		if !hasStringValue(state.ResolvedDestination) || state.Directory.IsNull() || state.Directory.IsUnknown() {
+			resp.Diagnostics.AddWarning("Upload ownership check deferred", fmt.Sprintf("Start instance %q and refresh again to verify which path belongs to this upload.", state.Instance.ValueString()))
+		}
 	} else if err := r.resolveLegacyUpload(ctx, &state); err != nil {
 		resp.Diagnostics.AddError("Unknown upload ownership", err.Error())
 		return

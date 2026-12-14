@@ -74,7 +74,7 @@ Directory hashes include entry boundaries and types. For unchanged legacy recurs
 
 ### Upgrading existing upload state
 
-Existing configurations and state continue to work without re-import or changing `destination`. Older file uploads resolve the owned child path during refresh.
+Existing configurations and state continue to work without re-import or changing `destination`. Refresh checks the guest only when the instance is running. For older file uploads and imports with incomplete ownership information, refresh preserves the existing state and warns if the check must wait. Start the instance and refresh again to resolve the owned path and type.
 
 Older recursive uploads did not record whether `destination` was an existing parent or the newly created payload root. Refresh preserves these resources and warns that ownership is unknown. Destroy removes their Terraform record and retains the remote files with a warning; it never guesses which directory is safe to delete.
 
