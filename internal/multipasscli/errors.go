@@ -36,6 +36,12 @@ func (e *CLIError) Unwrap() error {
 	return e.Err
 }
 
+// Diagnostic omits known daemon notices for classification, preserving the
+// original stderr for reporting.
+func (e *CLIError) Diagnostic() string {
+	return withoutKnownWarnings(e.Stderr)
+}
+
 // Strip only complete, known daemon notices, never arbitrary stderr.
 func withoutKnownWarnings(stderr string) string {
 	const header = "*** Warning! The %s driver is deprecated and will be removed in an upcoming release. ***\n\n"

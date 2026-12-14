@@ -33,6 +33,8 @@ func cloudInitCLIExit(t *testing.T, code int) *exec.ExitError {
 	return err
 }
 
+const driverNotice = "*** Warning! The Hyper-V driver is deprecated and will be removed in an upcoming release. ***\n\nWhen you are ready to have your instances migrated, please stop them (multipass stop --all) and switch to the new Host Compute System (HCS) driver (multipass set local.driver=hcs).\n\n"
+
 func TestCloudInitSSHDisconnectClassification(t *testing.T) {
 	exit255, exit2 := cloudInitCLIExit(t, 255), cloudInitCLIExit(t, 2)
 	for _, tc := range []struct {
@@ -41,6 +43,10 @@ func TestCloudInitSSHDisconnectClassification(t *testing.T) {
 		retry   bool
 	}{
 		{"exec failed: ssh connection failed: 'Socket error: Unknown error'", exit255, true},
+		{driverNotice + "exec failed: ssh connection failed: 'Socket error: disconnected'", exit255, true},
+		{driverNotice + driverNotice + "exec failed: [ssh client] channel creation failed: 'Socket error: disconnected'", exit255, true},
+		{driverNotice + "unexpected output\nexec failed: ssh connection failed: 'Socket error: disconnected'", exit255, false},
+		{driverNotice + "exec failed: ssh connection failed: 'Socket error: disconnected'", exit2, false},
 		{"exec failed: [ssh client] channel creation failed: 'Socket error: Unknown error'", exit255, true},
 		{"exec failed: [ssh client] could not obtain exit state: 'Socket error: disconnected'", exit255, true},
 		{"exec failed: [ssh proc] failed to open session channel: 'Socket error: disconnected'", exit255, true},

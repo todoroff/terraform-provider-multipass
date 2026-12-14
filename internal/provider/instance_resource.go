@@ -997,13 +997,14 @@ func isCloudInitSSHDisconnect(err error) bool {
 	if !errors.As(err, &cliErr) || !errors.As(err, &exitErr) || exitErr.ExitCode() != 255 {
 		return false
 	}
+	detail := cliErr.Diagnostic()
 	for _, prefix := range []string{
 		"exec failed: ssh connection failed: ",
 		"exec failed: [ssh client] channel creation failed: ",
 		"exec failed: [ssh client] could not obtain exit state: ",
 		"exec failed: [ssh proc] failed to open session channel: ",
 	} {
-		if strings.HasPrefix(cliErr.Stderr, prefix) && strings.Contains(cliErr.Stderr[len(prefix):], "Socket error:") {
+		if message, ok := strings.CutPrefix(detail, prefix); ok && strings.Contains(message, "Socket error:") {
 			return true
 		}
 	}

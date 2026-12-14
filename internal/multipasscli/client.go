@@ -247,7 +247,7 @@ func (c *client) LaunchInstance(ctx context.Context, opts models.LaunchOptions) 
 	if _, err := c.runWithStdin(ctx, stdin, args...); err != nil {
 		var cliErr *CLIError
 		if errors.As(err, &cliErr) {
-			diagnostic := withoutKnownWarnings(cliErr.Stderr)
+			diagnostic := cliErr.Diagnostic()
 			detail, ok := strings.CutPrefix(diagnostic, "launch failed: ")
 			detail = strings.TrimPrefix(detail, "The following errors occurred:\n")
 			if ok && (detail == fmt.Sprintf("instance %q already exists", opts.Name) || detail == fmt.Sprintf("instance %q is being prepared", opts.Name)) {

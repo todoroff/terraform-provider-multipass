@@ -19,6 +19,7 @@ func TestAcceptanceReadOnlySSHRetry(t *testing.T) {
 		want   error
 	}{
 		{"reconnect", transport, false, 2, nil},
+		{"driver notice", &multipasscli.CLIError{Err: transport.Err, Stderr: driverNotice + transport.Stderr}, false, 2, nil},
 		{"guest failure", guest, false, 1, guest},
 		{"cancellation", transport, true, 1, context.Canceled},
 	} {
