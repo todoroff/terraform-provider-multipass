@@ -475,6 +475,36 @@ func TestFailedMountUpdateCanBeReverted(t *testing.T) {
 	t.Logf("reverting to original config restores the mount; all calls=%v", c.calls)
 }
 
+func TestFailedMountUpdateKeepsEquivalentTarget(t *testing.T) {
+	ctx := context.Background()
+	c := newMountUpdateClient(map[string]string{"/data": "/src"})
+	r := &instanceResource{client: c, commandTimeout: time.Second}
+	s := resourceSchema(r)
+	typ := s.Type().TerraformType(ctx).(tftypes.Object).AttributeTypes["mounts"].(tftypes.List).ElementType
+	values := resizeValues()
+	values["mounts"] = []tftypes.Value{mountValue(typ, "/src", "/data")}
+	state := tfsdk.State{Schema: s, Raw: resourceValue(s, values)}
+	values["mounts"] = []tftypes.Value{mountValue(typ, "/missing-new-host-data", "/other"), mountValue(typ, "/src", "/data/")}
+	failed := resource.UpdateResponse{State: state}
+	r.Update(ctx, resource.UpdateRequest{State: state, Plan: tfsdk.Plan{Schema: s, Raw: resourceValue(s, values)}}, &failed)
+	if !failed.Diagnostics.HasError() || !reflect.DeepEqual(c.calls, []string{"mount /missing-new-host-data vm:/other"}) {
+		t.Fatalf("calls=%v diagnostics=%v", c.calls, failed.Diagnostics)
+	}
+
+	read := resource.ReadResponse{State: failed.State}
+	r.Read(ctx, resource.ReadRequest{State: failed.State}, &read)
+	var got instanceResourceModel
+	if read.Diagnostics.HasError() || read.State.Get(ctx, &got).HasError() || len(got.Mounts) != 1 ||
+		got.Mounts[0].HostPath.ValueString() != "/src" || r.mountTarget(got.Mounts[0].InstancePath.ValueString()) != "/data" {
+		t.Fatalf("lost retained mount: state=%v attached=%v diagnostics=%v", got.Mounts, c.attached, read.Diagnostics)
+	}
+	remove := resource.UpdateResponse{State: read.State}
+	r.Update(ctx, resource.UpdateRequest{State: read.State, Plan: tfsdk.Plan{Schema: s, Raw: resourceValue(s, resizeValues())}}, &remove)
+	if remove.Diagnostics.HasError() || len(c.attached) != 0 || !reflect.DeepEqual(c.calls, []string{"mount /missing-new-host-data vm:/other", "unmount vm:/data"}) {
+		t.Fatalf("calls=%v attached=%v diagnostics=%v", c.calls, c.attached, remove.Diagnostics)
+	}
+}
+
 func TestMountUpdateRetriesAfterLostReply(t *testing.T) {
 	for _, step := range []string{"unmount", "mount"} {
 		t.Run(step, func(t *testing.T) {

@@ -183,16 +183,18 @@ func (r *instanceResource) applyMountChanges(requestCtx, ctx context.Context, st
 	// restored even when its configuration is unchanged.
 	r.dropMissingMounts(state, attached)
 	// Older state may contain two spellings of a target that is still wanted.
-	replacements := make(map[string]models.Mount, len(desired))
+	replacements := make(map[string]mountConfigModel, len(desired))
 	for _, config := range desired {
-		mount := mountConfigToModel(config)
-		replacements[r.mountTarget(mount.InstancePath)] = mount
+		replacements[r.mountTarget(config.InstancePath.ValueString())] = config
 	}
 	for _, config := range mountDifference(state.Mounts, desired) {
 		target := r.mountTarget(config.InstancePath.ValueString())
-		// If the old source is gone or the replacement is already in place,
-		// retire the old state entry without touching the guest.
-		if existing, ok := attached[target]; ok && !r.sameMountSourceAndMode(existing, replacements[target]) {
+		existing, ok := attached[target]
+		if !ok {
+			continue // Already detached under another spelling.
+		}
+		replacement, wanted := replacements[target]
+		if !wanted || !r.sameMountSourceAndMode(existing, mountConfigToModel(replacement)) {
 			// Different sources at legacy relative and absolute keys can now
 			// share a target. Either recorded source may be the surviving mount.
 			owned := slices.ContainsFunc(state.Mounts, func(current mountConfigModel) bool {
@@ -212,9 +214,11 @@ func (r *instanceResource) applyMountChanges(requestCtx, ctx context.Context, st
 			r.dropMissingMounts(state, attached)
 			continue
 		}
+		// Record the confirmed attachment once before another mount can fail.
 		state.Mounts = slices.DeleteFunc(state.Mounts, func(current mountConfigModel) bool {
-			return current.InstancePath.Equal(config.InstancePath)
+			return r.mountTarget(current.InstancePath.ValueString()) == target
 		})
+		state.Mounts = append(state.Mounts, replacement)
 	}
 	// A retained target may have been reassigned outside Terraform.
 	for _, config := range state.Mounts {
