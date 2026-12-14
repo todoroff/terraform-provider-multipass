@@ -236,7 +236,7 @@ func (r *fileUploadResource) Create(ctx context.Context, req resource.CreateRequ
 		return
 	}
 
-	resp.Diagnostics.Append(r.transferUpload(ctx, &plan)...)
+	resp.Diagnostics.Append(r.transferUpload(ctx, &plan, false)...)
 	if resp.Diagnostics.HasError() {
 		return
 	}
@@ -320,6 +320,13 @@ func recordMissingUpload(ctx context.Context, state *fileUploadResourceModel, re
 	resp.Diagnostics.Append(resp.State.Set(ctx, state)...)
 }
 
+// A cleared hash on a recorded upload reserves the path for restoration only.
+// Imports also lack a hash, but have no configured payload.
+func pendingUploadRestoration(state *fileUploadResourceModel) bool {
+	return state.ContentHash.IsNull() && hasStringValue(state.ResolvedDestination) &&
+		(!state.Source.IsNull() || !state.Content.IsNull())
+}
+
 func (r *fileUploadResource) Update(ctx context.Context, req resource.UpdateRequest, resp *resource.UpdateResponse) {
 	if r.client == nil {
 		resp.Diagnostics.AddError("Client not configured", "The provider Multipass client was not configured.")
@@ -349,6 +356,7 @@ func (r *fileUploadResource) Update(ctx context.Context, req resource.UpdateRequ
 
 	// A stopped guest can defer ownership discovery until apply. Resolve
 	// the previous payload before using any new source or inline content.
+	restoring := pendingUploadRestoration(&state)
 	if !legacyRecursiveUpload(&state) && (!hasStringValue(state.ResolvedDestination) || state.Directory.IsNull()) {
 		if err := r.resolveLegacyUpload(ctx, &state); err != nil {
 			resp.Diagnostics.AddError("Unknown upload ownership", err.Error())
@@ -356,7 +364,7 @@ func (r *fileUploadResource) Update(ctx context.Context, req resource.UpdateRequ
 		}
 	}
 	plan.ResolvedDestination, plan.Directory = state.ResolvedDestination, state.Directory
-	resp.Diagnostics.Append(r.transferUpload(ctx, &plan)...)
+	resp.Diagnostics.Append(r.transferUpload(ctx, &plan, restoring)...)
 	if resp.Diagnostics.HasError() {
 		return
 	}
@@ -382,9 +390,7 @@ func (r *fileUploadResource) Delete(ctx context.Context, req resource.DeleteRequ
 		resp.Diagnostics.AddWarning("Legacy upload files retained", fmt.Sprintf("Removed the upload from state without deleting remote files at %s:%s. The old state does not identify which directory belongs to this upload; inspect the guest before removing any retained files manually.", instance, state.Destination.ValueString()))
 		return
 	}
-	// recordMissingUpload kept the path only for restoration. An import can
-	// also lack a hash, but has no configured payload.
-	if state.ContentHash.IsNull() && hasStringValue(state.ResolvedDestination) && (!state.Source.IsNull() || !state.Content.IsNull()) {
+	if pendingUploadRestoration(&state) {
 		return
 	}
 	if err := r.resolveLegacyUpload(ctx, &state); err != nil {
@@ -609,7 +615,7 @@ func (r *fileUploadResource) resolveUploadDestination(ctx context.Context, model
 	return nil
 }
 
-func (r *fileUploadResource) transferUpload(ctx context.Context, model *fileUploadResourceModel) (diags diag.Diagnostics) {
+func (r *fileUploadResource) transferUpload(ctx context.Context, model *fileUploadResourceModel, restoring bool) (diags diag.Diagnostics) {
 	src, content, d := r.prepareLocalSource(model)
 	diags.Append(d...)
 	if diags.HasError() {
@@ -641,6 +647,10 @@ func (r *fileUploadResource) transferUpload(ctx context.Context, model *fileUplo
 	kind, err := r.remotePathKind(ctx, instance, dest)
 	if err != nil {
 		diags.AddError("Failed to inspect owned path", err.Error())
+		return
+	}
+	if restoring && kind != "missing" {
+		diags.AddError("Upload destination occupied", fmt.Sprintf("The previously missing path %q on instance %q now contains a %s. Inspect the guest and move the conflicting path aside or choose a different destination before retrying.", dest, instance, kind))
 		return
 	}
 	if ambiguous && kind != "missing" {

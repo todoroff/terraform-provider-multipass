@@ -293,7 +293,7 @@ func TestLegacyRecursiveUpdateRecordsOnlyNewTransfer(t *testing.T) {
 	c := &uploadOwnershipClient{paths: map[string]string{"/root": "directory", "/root/old": "retained"}}
 	r := &fileUploadResource{client: c}
 	m := fileUploadResourceModel{ID: types.StringValue("vm:/root"), Instance: types.StringValue("vm"), Destination: types.StringValue("/root"), Source: types.StringValue(src), Recursive: types.BoolValue(true)}
-	if d := r.transferUpload(ctx, &m); d.HasError() {
+	if d := r.transferUpload(ctx, &m, false); d.HasError() {
 		t.Fatal(d)
 	}
 	if m.ResolvedDestination.ValueString() != "/root/bundle" || !m.Directory.ValueBool() {

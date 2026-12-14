@@ -138,7 +138,7 @@ func TestUploadOwnsOnlyTransferredPath(t *testing.T) {
 				t.Fatal(model.ResolvedDestination)
 			}
 			if kind == "directory" { // Repeated transfers must remain within the recorded root.
-				if d := r.transferUpload(context.Background(), &model); d.HasError() {
+				if d := r.transferUpload(context.Background(), &model, false); d.HasError() {
 					t.Fatal(d)
 				}
 				if c.paths[expected+"/payload"] != "uploaded" {
@@ -284,6 +284,71 @@ func TestUploadRefreshAfterSameNameInstanceReplacement(t *testing.T) {
 			r.Update(ctx, resource.UpdateRequest{State: read.State, Plan: updatePlan}, &update)
 			if update.Diagnostics.HasError() || !update.State.Raw.Equal(state.Raw) || client.paths[owned] == "" || client.paths["/shared/other"] != "keep" {
 				t.Fatalf("unexpected restoration: %v %v %s", client.paths, update.Diagnostics, update.State.Raw)
+			}
+		})
+	}
+}
+
+func TestUploadRestorationRefusesReoccupiedPath(t *testing.T) {
+	for _, tc := range []struct {
+		name                 string
+		directory, missingVM bool
+	}{
+		{"file", false, false},
+		{"directory", true, false},
+		{"replacement VM with file", false, true},
+		{"replacement VM with directory", true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			client := &uploadOwnershipClient{paths: map[string]string{}}
+			r := &fileUploadResource{client: client, commandTimeout: time.Second}
+			s := resourceSchema(r)
+			inputs := map[string]any{"instance": "vm", "destination": "/srv/app", "recursive": tc.directory, "create_parents": true}
+			if tc.directory {
+				inputs["source"] = t.TempDir()
+			} else {
+				inputs["content"] = "config"
+			}
+			created := resource.CreateResponse{State: tfsdk.State{Schema: s}}
+			r.Create(ctx, resource.CreateRequest{Plan: tfsdk.Plan{Schema: s, Raw: resourceValue(s, inputs)}}, &created)
+			if created.Diagnostics.HasError() {
+				t.Fatal(created.Diagnostics)
+			}
+			client.paths = map[string]string{}
+			if tc.missingVM {
+				r.client = &testClient{getInstance: func(context.Context, string) (*models.Instance, error) {
+					return nil, multipasscli.ErrNotFound
+				}}
+			}
+			read := resource.ReadResponse{State: created.State}
+			r.Read(ctx, resource.ReadRequest{State: created.State}, &read)
+			if read.Diagnostics.HasError() || read.State.Raw.IsNull() {
+				t.Fatalf("expected a pending restoration: %v", read.Diagnostics)
+			}
+			plan := planUploadUpdate(t, read.State, inputs)
+
+			// A replacement image or another process filled the exact path
+			// after refresh. A matching type doesn't imply ownership.
+			r.client = client
+			want := map[string]string{"/srv/app": "unrelated"}
+			if tc.directory {
+				want = map[string]string{"/srv/app": "directory", "/srv/app/keep": "unrelated"}
+			}
+			for k, v := range want {
+				client.paths[k] = v
+			}
+			update := resource.UpdateResponse{State: read.State}
+			r.Update(ctx, resource.UpdateRequest{State: read.State, Plan: plan}, &update)
+			if !update.Diagnostics.HasError() || !update.State.Raw.Equal(read.State.Raw) || !reflect.DeepEqual(client.paths, want) {
+				t.Fatalf("restoration adopted the replacement: %v %v", client.paths, update.Diagnostics)
+			}
+			read = resource.ReadResponse{State: update.State}
+			r.Read(ctx, resource.ReadRequest{State: update.State}, &read)
+			deleted := resource.DeleteResponse{State: read.State}
+			r.Delete(ctx, resource.DeleteRequest{State: read.State}, &deleted)
+			if read.Diagnostics.HasError() || deleted.Diagnostics.HasError() || !reflect.DeepEqual(client.paths, want) {
+				t.Fatalf("destroy removed the replacement: %v %v %v", client.paths, read.Diagnostics, deleted.Diagnostics)
 			}
 		})
 	}
@@ -483,7 +548,7 @@ func TestUploadDirectoryRetainsRenamedRoot(t *testing.T) {
 	}
 	m := fileUploadResourceModel{Instance: types.StringValue("vm"), Source: types.StringValue(src), Destination: types.StringValue("/shared/renamed"), Recursive: types.BoolValue(true), CreateParents: types.BoolValue(true)}
 	for i := 0; i < 2; i++ {
-		if d := r.transferUpload(context.Background(), &m); d.HasError() {
+		if d := r.transferUpload(context.Background(), &m, false); d.HasError() {
 			t.Fatal(d)
 		}
 	}
@@ -542,7 +607,7 @@ func TestUploadCleansStagingAfterInterruption(t *testing.T) {
 			r := &fileUploadResource{client: c}
 			m := fileUploadResourceModel{Instance: types.StringValue("vm"), Source: types.StringValue(t.TempDir()), Destination: types.StringValue("/owned"), ResolvedDestination: types.StringValue("/owned"), Directory: types.BoolValue(true), Recursive: types.BoolValue(true)}
 			before := time.Now()
-			d := r.transferUpload(ctx, &m)
+			d := r.transferUpload(ctx, &m, false)
 			if !d.HasError() || d[0].Detail() != ctx.Err().Error() {
 				t.Fatalf("original transfer error lost: %v", d)
 			}
