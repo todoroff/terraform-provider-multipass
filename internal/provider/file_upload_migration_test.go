@@ -187,6 +187,130 @@ func TestRecordedRelativeDirectoryUpgrade(t *testing.T) {
 	}
 }
 
+func TestLegacyRelativeFileImport(t *testing.T) {
+	const home = "/srv/guest user/config"
+	const mounted = "/mnt/project/config"
+	for _, version := range []string{"2.1", "2.3"} {
+		t.Run(version, func(t *testing.T) {
+			ctx := context.Background()
+			client := &uploadOwnershipClient{paths: map[string]string{
+				"config": "unrelated", home: "unrelated", mounted: "original",
+			}}
+			r := &fileUploadResource{client: client, commandTimeout: time.Second}
+			s := resourceSchema(r)
+			values := map[string]any{"id": "vm:config", "instance": "vm", "destination": "config"}
+			// Earlier versions recorded the type but no absolute path. Before
+			// 2.2, imports had neither a type nor a resolved destination.
+			if version == "2.3" {
+				values["directory"], values["resolved_destination"] = false, "config"
+			}
+			state := tfsdk.State{Schema: s, Raw: resourceValue(s, values)}
+			read := resource.ReadResponse{State: state}
+			r.Read(ctx, resource.ReadRequest{State: state}, &read)
+			if read.Diagnostics.HasError() || read.Diagnostics.WarningsCount() == 0 || !read.State.Raw.Equal(state.Raw) || len(client.calls) != 0 {
+				t.Fatalf("refresh guessed an imported file: %v %v", client.calls, read.Diagnostics)
+			}
+			del := resource.DeleteResponse{State: state}
+			r.Delete(ctx, resource.DeleteRequest{State: state}, &del)
+			if del.Diagnostics.HasError() || del.Diagnostics.WarningsCount() == 0 || len(client.calls) != 0 {
+				t.Fatalf("destroy guessed an imported file: %v %v", client.calls, del.Diagnostics)
+			}
+			inputs := map[string]any{"instance": "vm", "destination": "config", "content": "updated"}
+			plan := planUploadUpdate(t, state, inputs)
+			var model fileUploadResourceModel
+			if d := plan.Get(ctx, &model); d.HasError() || !model.ResolvedDestination.IsUnknown() {
+				t.Fatalf("expected destination discovery during update: %v %s", d, plan.Raw)
+			}
+			update := resource.UpdateResponse{State: state}
+			r.Update(ctx, resource.UpdateRequest{State: state, Plan: plan}, &update)
+			if !update.Diagnostics.HasError() || !update.State.Raw.Equal(state.Raw) ||
+				client.paths["config"] != "unrelated" || client.paths[home] != "unrelated" || client.paths[mounted] != "original" {
+				t.Fatalf("adopted an unrelated file: %v %v", client.paths, update.Diagnostics)
+			}
+			delete(client.paths, home)
+			delete(client.paths, "config")
+			update = resource.UpdateResponse{State: state}
+			r.Update(ctx, resource.UpdateRequest{State: state, Plan: plan}, &update)
+			if update.Diagnostics.HasError() || update.State.Get(ctx, &model).HasError() ||
+				model.ResolvedDestination.ValueString() != home || client.paths[home] != "updated" {
+				t.Fatalf("failed to record fresh upload: %v %v", client.paths, update.Diagnostics)
+			}
+			del = resource.DeleteResponse{State: update.State}
+			r.Delete(ctx, resource.DeleteRequest{State: update.State}, &del)
+			if len(del.Diagnostics) != 0 || !reflect.DeepEqual(client.paths, map[string]string{mounted: "original"}) {
+				t.Fatalf("removed the wrong file: %v %v", client.paths, del.Diagnostics)
+			}
+		})
+	}
+}
+
+func TestNewRelativeFileImport(t *testing.T) {
+	const home = "/srv/guest user/config"
+	for _, mode := range []string{"running", "deferred refresh", "deferred update"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx := context.Background()
+			client := &uploadOwnershipClient{paths: map[string]string{"config": "original", home: "original"}}
+			r := &fileUploadResource{client: client, commandTimeout: time.Second}
+			s := resourceSchema(r)
+			imp := resource.ImportStateResponse{State: tfsdk.State{Schema: s, Raw: resourceValue(s, nil)}}
+			r.ImportState(ctx, resource.ImportStateRequest{ID: "vm:config"}, &imp)
+			if imp.Diagnostics.HasError() {
+				t.Fatal(imp.Diagnostics)
+			}
+			state := imp.State
+			if mode != "running" {
+				r.client = &stoppedUploadClient{client}
+				read := resource.ReadResponse{State: state}
+				r.Read(ctx, resource.ReadRequest{State: state}, &read)
+				if read.Diagnostics.HasError() || len(client.calls) != 0 || !read.State.Raw.Equal(state.Raw) {
+					t.Fatalf("deferred import changed: %v %v", client.calls, read.Diagnostics)
+				}
+				r.client = client
+			}
+			if mode != "deferred update" {
+				read := resource.ReadResponse{State: state}
+				r.Read(ctx, resource.ReadRequest{State: state}, &read)
+				var model fileUploadResourceModel
+				if len(read.Diagnostics) != 0 || read.State.Get(ctx, &model).HasError() ||
+					model.ResolvedDestination.ValueString() != home || !model.Directory.Equal(types.BoolValue(false)) {
+					t.Fatalf("failed to resolve new file import: %v %v", model.ResolvedDestination, read.Diagnostics)
+				}
+				state = read.State
+			}
+			inputs := map[string]any{"instance": "vm", "destination": "config", "content": "updated"}
+			plan := planUploadUpdate(t, state, inputs)
+			update := resource.UpdateResponse{State: state}
+			r.Update(ctx, resource.UpdateRequest{State: state, Plan: plan}, &update)
+			var model fileUploadResourceModel
+			if update.Diagnostics.HasError() || update.State.Get(ctx, &model).HasError() ||
+				model.ResolvedDestination.ValueString() != home || client.paths[home] != "updated" {
+				t.Fatalf("new import was not updated in place: %v %v", client.paths, update.Diagnostics)
+			}
+		})
+	}
+}
+
+func TestTransferredRelativeFileRemainsOwned(t *testing.T) {
+	ctx := context.Background()
+	client := &uploadOwnershipClient{paths: map[string]string{"config": "original"}}
+	r := &fileUploadResource{client: client}
+	s := resourceSchema(r)
+	state := tfsdk.State{Schema: s, Raw: resourceValue(s, map[string]any{
+		"id": "vm:config", "instance": "vm", "destination": "config", "content": "original",
+		"directory": false, "resolved_destination": "config", "content_hash": hashBytes([]byte("original")),
+	})}
+	read := resource.ReadResponse{State: state}
+	r.Read(ctx, resource.ReadRequest{State: state}, &read)
+	if len(read.Diagnostics) != 0 || !read.State.Raw.Equal(state.Raw) {
+		t.Fatalf("transferred file lost ownership: %s %v", read.State.Raw, read.Diagnostics)
+	}
+	del := resource.DeleteResponse{State: read.State}
+	r.Delete(ctx, resource.DeleteRequest{State: read.State}, &del)
+	if len(del.Diagnostics) != 0 || len(client.paths) != 0 {
+		t.Fatalf("transferred file retained: %v %v", client.paths, del.Diagnostics)
+	}
+}
+
 func TestNewRelativeUploadRecordsAbsoluteDirectory(t *testing.T) {
 	ctx := context.Background()
 	const owned = "/srv/guest user/shared/bundle"
