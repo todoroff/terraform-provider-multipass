@@ -46,6 +46,8 @@ Creation uses the current Multipass alias context and records it. Refresh and de
 
 Import with `<context>.<name>` when names occur in multiple contexts. Existing unqualified state is resolved by name and recorded instance; ambiguous matches fail instead of selecting an arbitrary alias.
 
+Import records the full command reported by Multipass, including any shell wrapper, and leaves `working_directory` unset. Refresh preserves a configured `working_directory` while the recorded command matches its wrapper. If the command changes outside Terraform, refresh records the new command verbatim and clears `working_directory`.
+
 ## Concurrent operations
 
 Multipass stores aliases in one client-side dictionary shared across daemon addresses. The provider serializes commands that can change that dictionary across all provider configurations in its process. This includes instance deletion and launch (older Multipass blueprints can create aliases). Waiting honors the operation timeout and cancellation. Avoid concurrent alias changes from other Terraform processes or manual CLI sessions; those processes do not share the provider lock.

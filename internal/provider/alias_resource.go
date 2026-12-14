@@ -148,9 +148,13 @@ func (r *aliasResource) Read(ctx context.Context, req resource.ReadRequest, resp
 	state.Context = types.StringValue(alias.Context)
 	state.ID = types.StringValue(alias.Context + "." + alias.Name)
 	state.Instance = types.StringValue(alias.Instance)
-	// command and working_directory are kept from state because
-	// the API returns the wrapped command which doesn't match
-	// the user's original values.
+	// Keep the original fields only while they describe the exact CLI command.
+	// Imported or changed shell commands cannot be unwrapped unambiguously.
+	expected := multipasscli.AliasCommand(state.Command.ValueString(), state.WorkingDirectory.ValueString())
+	if !hasStringValue(state.Command) || alias.Command != expected {
+		state.Command = types.StringValue(alias.Command)
+		state.WorkingDirectory = types.StringNull()
+	}
 	resp.Diagnostics.Append(resp.State.Set(ctx, &state)...)
 }
 

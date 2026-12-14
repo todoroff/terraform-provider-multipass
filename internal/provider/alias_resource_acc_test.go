@@ -38,7 +38,6 @@ func TestAccAliasResource_basic(t *testing.T) {
 				ImportStateId:                        aliasName,
 				ImportStateVerify:                    true,
 				ImportStateVerifyIdentifierAttribute: "name",
-				ImportStateVerifyIgnore:              []string{"command"},
 			},
 		},
 	})

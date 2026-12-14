@@ -417,7 +417,7 @@ func (c *client) CreateAlias(ctx context.Context, alias models.Alias) error {
 	}
 	args := []string{"alias", "--no-map-working-directory"}
 
-	command := aliasCommand(alias.Command, alias.WorkingDirectory)
+	command := AliasCommand(alias.Command, alias.WorkingDirectory)
 
 	args = append(args, fmt.Sprintf("%s:%s", alias.Instance, command))
 	args = append(args, alias.Name)
@@ -729,9 +729,9 @@ func cloneAliases(in []models.Alias) []models.Alias {
 	return out
 }
 
-// aliasCommand returns the command string for a multipass alias. When dir is
+// AliasCommand returns the command string for a multipass alias. When dir is
 // non-empty the command is wrapped so it executes in that directory.
-func aliasCommand(command, dir string) string {
+func AliasCommand(command, dir string) string {
 	if dir != "" {
 		return "bash -c " + shellQuote("cd -- "+shellQuote(dir)+" && exec "+command)
 	}

@@ -16,15 +16,16 @@ import (
 
 type contextAliasClient struct {
 	multipasscli.Client
-	active string
-	calls  []string
+	active  string
+	calls   []string
+	aliases []models.Alias
 }
 
 func (c *contextAliasClient) CurrentAliasContext(context.Context) (string, error) {
 	return c.active, nil
 }
 func (c *contextAliasClient) ListAliases(context.Context, bool) ([]models.Alias, error) {
-	return []models.Alias{{Context: "dev", Name: "shell", Instance: "dev-vm"}, {Context: "prod", Name: "shell", Instance: "prod-vm"}}, nil
+	return c.aliases, nil
 }
 func (c *contextAliasClient) DeleteAlias(_ context.Context, name string) error {
 	c.calls = append(c.calls, name)
@@ -80,9 +81,64 @@ func TestAliasRejectsInvalidArgumentsBeforeDeletion(t *testing.T) {
 	}
 }
 
+func TestAliasReadCommand(t *testing.T) {
+	const wrapped = `bash -c 'cd -- '\''/data dir'\'' && exec ls'`
+	ctx := context.Background()
+	for _, tc := range []struct {
+		name                string
+		command, directory  any
+		actual, wantCommand string
+		wantDirectory       string
+	}{
+		{"import", nil, nil, "ls", "ls", ""},
+		{"import wrapped command verbatim", nil, nil, wrapped, wrapped, ""},
+		{"command drift", "ls", nil, "pwd", "pwd", ""},
+		{"working directory preserved", "ls", "/data dir", wrapped, "ls", "/data dir"},
+		{"wrapper changed", "ls", "/data dir", "pwd", "pwd", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client := &contextAliasClient{aliases: []models.Alias{
+				{Context: "dev", Name: "shell", Instance: "vm", Command: tc.actual},
+			}}
+			r := &aliasResource{client: client}
+			s := resourceSchema(r)
+			state := tfsdk.State{Schema: s, Raw: resourceValue(s, nil)}
+			if tc.command == nil {
+				imported := resource.ImportStateResponse{State: state}
+				r.ImportState(ctx, resource.ImportStateRequest{ID: "shell"}, &imported)
+				if imported.Diagnostics.HasError() {
+					t.Fatal(imported.Diagnostics)
+				}
+				state = imported.State
+			} else {
+				state.Raw = resourceValue(s, map[string]any{
+					"id": "dev.shell", "name": "shell", "instance": "vm", "context": "dev",
+					"command": tc.command, "working_directory": tc.directory,
+				})
+			}
+			resp := resource.ReadResponse{State: state}
+			r.Read(ctx, resource.ReadRequest{State: state}, &resp)
+			if resp.Diagnostics.HasError() {
+				t.Fatal(resp.Diagnostics)
+			}
+			var got aliasResourceModel
+			if d := resp.State.Get(ctx, &got); d.HasError() {
+				t.Fatal(d)
+			}
+			if got.Command.ValueString() != tc.wantCommand || got.WorkingDirectory.ValueString() != tc.wantDirectory ||
+				got.WorkingDirectory.IsNull() != (tc.wantDirectory == "") {
+				t.Fatalf("command=%s working_directory=%s", got.Command, got.WorkingDirectory)
+			}
+		})
+	}
+}
+
 func TestAliasContextOwnership(t *testing.T) {
 	ctx := context.Background()
-	c := &contextAliasClient{active: "prod"}
+	c := &contextAliasClient{active: "prod", aliases: []models.Alias{
+		{Context: "dev", Name: "shell", Instance: "dev-vm", Command: "bash"},
+		{Context: "prod", Name: "shell", Instance: "prod-vm", Command: "bash"},
+	}}
 	r := &aliasResource{client: c}
 	s := resourceSchema(r)
 	values := map[string]any{"id": "dev.shell", "name": "shell", "context": "dev", "instance": "dev-vm", "command": "bash"}
