@@ -165,6 +165,80 @@ func TestFileDownloadUpdatePlansNewHash(t *testing.T) {
 	}
 }
 
+func TestFileDownloadProtectExistingPayload(t *testing.T) {
+	for _, tc := range []struct {
+		name                        string
+		recursive, alreadyProtected bool
+	}{
+		{"protect file", false, false},
+		{"protect directory", true, false},
+		{"change options while protected", false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			dest := t.TempDir()
+			file := filepath.Join(dest, "payload")
+			if err := os.WriteFile(file, []byte("original"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			owned := file
+			if tc.recursive {
+				owned = dest
+			}
+			r := &fileDownloadResource{hostOS: "windows", commandTimeout: time.Second, client: &testClient{
+				exec: func(context.Context, string, []string) error { t.Fatal("unexpected archive"); return nil },
+				transferCapture: func(context.Context, multipasscli.TransferOptions) ([]byte, error) {
+					t.Fatal("unexpected transfer")
+					return nil, nil
+				},
+			}}
+			s := resourceSchema(r)
+			values := map[string]any{
+				"id": "download", "instance": "vm", "source": "/tmp/payload", "destination": dest,
+				"recursive": tc.recursive, "create_parents": true, "overwrite": !tc.alreadyProtected,
+				"content_hash": "old-hash", "resolved_destination": owned,
+			}
+			prior := resourceValue(s, values)
+			values["overwrite"] = false
+			if tc.alreadyProtected {
+				values["create_parents"] = false
+			}
+			next := resourceValue(s, values)
+			delete(values, "id")
+			delete(values, "content_hash")
+			delete(values, "resolved_destination")
+			server := providerserver.NewProtocol6(New("test")())()
+			resp, err := server.PlanResourceChange(ctx, &tfprotov6.PlanResourceChangeRequest{
+				TypeName: "multipass_file_download", PriorState: dynamicValue(t, prior),
+				ProposedNewState: dynamicValue(t, next), Config: dynamicValue(t, resourceValue(s, values)),
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(resp.Diagnostics) != 0 || len(resp.RequiresReplace) != 0 {
+				t.Fatalf("unexpected diagnostics or replacement: %v %v", resp.Diagnostics, resp.RequiresReplace)
+			}
+			planned, err := resp.PlannedState.Unmarshal(next.Type())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !planned.Equal(next) {
+				t.Errorf("protection change should keep the prior hash and destination: %s", planned)
+			}
+			update := resource.UpdateResponse{State: tfsdk.State{Schema: s}}
+			r.Update(ctx, resource.UpdateRequest{
+				State: tfsdk.State{Schema: s, Raw: prior}, Plan: tfsdk.Plan{Schema: s, Raw: planned},
+			}, &update)
+			if update.Diagnostics.HasError() || !update.State.Raw.Equal(next) {
+				t.Fatalf("expected protected download in state: %v %s", update.Diagnostics, update.State.Raw)
+			}
+			if data, err := os.ReadFile(file); err != nil || string(data) != "original" {
+				t.Fatalf("download changed: %q %v", data, err)
+			}
+		})
+	}
+}
+
 func TestFileDownloadReadDetectsMissingChild(t *testing.T) {
 	ctx := context.Background()
 	dest := t.TempDir()
@@ -198,6 +272,7 @@ func TestDownloadTriggerReplacement(t *testing.T) {
 			values := map[string]any{"id": "download", "instance": "vm", "source": "/tmp/file", "destination": "output", "recursive": false, "create_parents": true, "overwrite": true, "triggers": map[string]tftypes.Value{"revision": tftypes.NewValue(tftypes.String, "one")}}
 			prior := resourceValue(s, values)
 			values["triggers"] = change.triggers
+			values["overwrite"] = false
 			next := resourceValue(s, values)
 			delete(values, "id")
 			server := providerserver.NewProtocol6(New("test")())()

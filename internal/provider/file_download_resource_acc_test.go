@@ -72,6 +72,7 @@ resource "multipass_file_download" "test" {
 		Steps: []resource.TestStep{
 			{Config: config("first", false, "one"), Check: check("first")},
 			{Config: config("updated", true, "one"), Check: check("updated")},
+			{Config: config("protected", false, "one"), Check: check("updated")},
 			{Config: config("replaced", true, "two"), Check: check("replaced")},
 		},
 	})

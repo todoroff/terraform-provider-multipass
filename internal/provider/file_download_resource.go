@@ -30,6 +30,7 @@ var (
 	_ resource.Resource                = (*fileDownloadResource)(nil)
 	_ resource.ResourceWithConfigure   = (*fileDownloadResource)(nil)
 	_ resource.ResourceWithImportState = (*fileDownloadResource)(nil)
+	_ resource.ResourceWithModifyPlan  = (*fileDownloadResource)(nil)
 )
 
 // NewFileDownloadResource registers the download resource with the provider.
@@ -157,6 +158,31 @@ func (r *fileDownloadResource) Configure(_ context.Context, req resource.Configu
 	r.commandTimeout = data.commandTimeout
 }
 
+// Changing transfer options must not rewrite a protected download. Keep its
+// computed values known at plan time too, so downstream triggers stay stable.
+func (plan *fileDownloadResourceModel) retainProtectedDownload(state fileDownloadResourceModel) bool {
+	if !plan.Overwrite.Equal(types.BoolValue(false)) || !plan.Recursive.Equal(state.Recursive) ||
+		!plan.Instance.Equal(state.Instance) || !plan.Source.Equal(state.Source) ||
+		!plan.Destination.Equal(state.Destination) || !plan.Triggers.Equal(state.Triggers) {
+		return false
+	}
+	plan.ContentHash = state.ContentHash
+	plan.ResolvedDestination = state.ResolvedDestination
+	return true
+}
+
+func (r *fileDownloadResource) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
+	if req.State.Raw.IsNull() || req.Plan.Raw.IsNull() {
+		return
+	}
+	var plan, state fileDownloadResourceModel
+	resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
+	resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
+	if !resp.Diagnostics.HasError() && plan.retainProtectedDownload(state) {
+		resp.Diagnostics.Append(resp.Plan.Set(ctx, &plan)...)
+	}
+}
+
 func (r *fileDownloadResource) Create(ctx context.Context, req resource.CreateRequest, resp *resource.CreateResponse) {
 	if r.client == nil {
 		resp.Diagnostics.AddError("Client not configured", "The provider Multipass client was not configured.")
@@ -224,8 +250,9 @@ func (r *fileDownloadResource) Update(ctx context.Context, req resource.UpdateRe
 		return
 	}
 
-	var plan fileDownloadResourceModel
+	var plan, state fileDownloadResourceModel
 	resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
+	resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
 	if resp.Diagnostics.HasError() {
 		return
 	}
@@ -233,6 +260,10 @@ func (r *fileDownloadResource) Update(ctx context.Context, req resource.UpdateRe
 	updateTimeout, diags := plan.Timeouts.Update(ctx, r.commandTimeout)
 	resp.Diagnostics.Append(diags...)
 	if resp.Diagnostics.HasError() {
+		return
+	}
+	if plan.retainProtectedDownload(state) {
+		resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
 		return
 	}
 	ctx, cancel := context.WithTimeout(ctx, updateTimeout)
