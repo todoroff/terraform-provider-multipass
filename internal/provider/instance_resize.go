@@ -49,11 +49,11 @@ func (r *instanceResource) ModifyPlan(ctx context.Context, req resource.ModifyPl
 	if !req.Plan.Raw.IsNull() && r.client != nil {
 		var zone types.String
 		resp.Diagnostics.Append(req.Config.GetAttribute(ctx, path.Root("zone"), &zone)...)
-		if !zone.IsNull() {
-			if err := multipasscli.RequireZones(r.versions); err != nil {
-				resp.Diagnostics.AddAttributeError(path.Root("zone"), "Availability zones unsupported", err.Error())
-				return
-			}
+		if !resp.Diagnostics.HasError() && !zone.IsNull() {
+			resp.Diagnostics.Append(r.validateZonePlan(ctx, zone, req.State.Raw.IsNull(), req.Plan.Raw.Equal(req.State.Raw))...)
+		}
+		if resp.Diagnostics.HasError() {
+			return
 		}
 	}
 	if req.State.Raw.IsNull() || req.Plan.Raw.IsNull() {

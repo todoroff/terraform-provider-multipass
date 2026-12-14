@@ -246,6 +246,58 @@ func TestZoneImportAndUnavailableDataSource(t *testing.T) {
 	}
 }
 
+func TestZonePlanChecksExplicitPlacementBeforeReplacement(t *testing.T) {
+	for _, tc := range []struct {
+		name                string
+		zone                any
+		create, destroy     bool
+		listErr             error
+		wantList, wantError bool
+	}{
+		{name: "change", zone: "zone2", wantList: true},
+		{name: "misspelled", zone: "zoen2", wantList: true, wantError: true},
+		{name: "disabled", zone: "zone3", wantList: true, wantError: true},
+		{name: "listing failed", zone: "zone2", listErr: errors.New("offline"), wantList: true, wantError: true},
+		{name: "unchanged during outage", zone: "zone1"},
+		{name: "omitted"},
+		{name: "unknown replacement", zone: tftypes.UnknownValue, wantError: true},
+		{name: "unknown on creation", zone: tftypes.UnknownValue, create: true},
+		{name: "disabled on creation", zone: "zone3", create: true, wantList: true, wantError: true},
+		{name: "destroy", zone: "zone3", destroy: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			listed := false
+			c := &zoneTestClient{listZones: func(context.Context) ([]models.Zone, error) {
+				listed = true
+				return []models.Zone{{Name: "zone1"}, {Name: "zone2", Available: true}, {Name: "zone3"}}, tc.listErr
+			}}
+			r := &instanceResource{client: c, versions: zoneVersions}
+			s := resourceSchema(r)
+			values := resizeValues()
+			values["zone"] = "zone1"
+			prior := resourceValue(s, values)
+			if tc.create {
+				prior = tftypes.NewValue(prior.Type(), nil)
+			}
+			values["zone"] = tc.zone
+			config := resourceValue(s, values)
+			plan := config
+			if tc.destroy {
+				plan = tftypes.NewValue(plan.Type(), nil)
+			}
+			resp := resource.ModifyPlanResponse{}
+			r.ModifyPlan(ctx, resource.ModifyPlanRequest{
+				Config: tfsdk.Config{Schema: s, Raw: config}, Plan: tfsdk.Plan{Schema: s, Raw: plan},
+				State: tfsdk.State{Schema: s, Raw: prior},
+			}, &resp)
+			if listed != tc.wantList || resp.Diagnostics.HasError() != tc.wantError {
+				t.Fatalf("listed=%t, diagnostics=%v", listed, resp.Diagnostics)
+			}
+		})
+	}
+}
+
 func TestZonePlanVersionGate(t *testing.T) {
 	ctx := context.Background()
 	r := &instanceResource{client: &testClient{}, versions: models.VersionInfo{Client: "1.17.0", Daemon: "1.16.1"}}
