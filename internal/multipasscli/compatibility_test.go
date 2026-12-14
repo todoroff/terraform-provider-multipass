@@ -13,11 +13,20 @@ import (
 	"github.com/todoroff/terraform-provider-multipass/internal/models"
 )
 
+func TestExecUsesGuestWorkingDirectoryForRelativePaths(t *testing.T) {
+	c, _ := recordingClient(t)
+	t.Setenv("MULTIPASS_TEST_RESPONSES", `{"exec --no-map-working-directory vm -- cat relative.txt":{"Stdout":"guest file"}}`)
+	out, err := c.ExecCapture(context.Background(), "vm", []string{"cat", "relative.txt"})
+	if err != nil || string(out) != "guest file" {
+		t.Fatalf("relative guest path: %q, %v", out, err)
+	}
+}
+
 func TestGuestFailuresPreserveExitStatus(t *testing.T) {
 	for _, code := range []int{1, 2, 127, 255} {
 		t.Run(fmt.Sprint(code), func(t *testing.T) {
 			c, _ := recordingClient(t)
-			t.Setenv("MULTIPASS_TEST_RESPONSES", fmt.Sprintf(`{"exec vm -- command":{"Stdout":"details","Stderr":"not found; timeout; does not exist","ExitCode":%d}}`, code))
+			t.Setenv("MULTIPASS_TEST_RESPONSES", fmt.Sprintf(`{"exec --no-map-working-directory vm -- command":{"Stdout":"details","Stderr":"not found; timeout; does not exist","ExitCode":%d}}`, code))
 			err := c.Exec(context.Background(), "vm", []string{"command"})
 			var cliErr *CLIError
 			var exitErr *exec.ExitError

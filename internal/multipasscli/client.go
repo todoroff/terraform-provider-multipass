@@ -272,7 +272,9 @@ func (c *client) ExecCapture(ctx context.Context, instance string, command []str
 		return nil, fmt.Errorf("exec command cannot be empty")
 	}
 
-	args := []string{"exec", instance, "--"}
+	// Match transfer's guest-relative paths even when the host working
+	// directory is mounted in the instance.
+	args := []string{"exec", "--no-map-working-directory", instance, "--"}
 	args = append(args, command...)
 
 	return c.run(ctx, args...)
