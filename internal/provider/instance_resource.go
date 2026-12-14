@@ -6,10 +6,13 @@ import (
 	"errors"
 	"fmt"
 	"os/exec"
+	guestpath "path"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/hashicorp/go-version"
 	"github.com/hashicorp/terraform-plugin-framework-timeouts/resource/timeouts"
 	"github.com/hashicorp/terraform-plugin-framework-validators/boolvalidator"
 	"github.com/hashicorp/terraform-plugin-framework-validators/int64validator"
@@ -608,24 +611,25 @@ func (r *instanceResource) Update(ctx context.Context, req resource.UpdateReques
 		state.Primary = plan.Primary
 	}
 
-	toAdd, toRemove := diffMounts(plan.Mounts, state.Mounts)
-	if len(toAdd) > 0 || len(toRemove) > 0 {
-		// Simplify lifecycle: unmount all current mounts, then recreate the
-		// desired set from the plan. This avoids depending on per-path umount
-		// semantics and guarantees the final set matches Terraform config.
-		if err := r.client.Unmount(ctx, plan.Name.ValueString(), models.Mount{}); err != nil {
-			resp.Diagnostics.AddError("Failed to unmount existing mounts", err.Error())
+	// Scope removals to previously managed targets. Record each success so
+	// retries after a partial update can restore just the missing mounts.
+	for _, m := range mountDifference(state.Mounts, plan.Mounts) {
+		mount := mountConfigToModel(m)
+		mount.InstancePath = r.mountTarget(mount.InstancePath)
+		if err := r.client.Unmount(ctx, plan.Name.ValueString(), mount); err != nil {
+			resp.Diagnostics.AddError("Failed to unmount directory", err.Error())
 			return
 		}
-		state.Mounts = []mountConfigModel{}
-
-		for _, m := range plan.Mounts {
-			if err := r.client.Mount(ctx, plan.Name.ValueString(), mountConfigToModel(m)); err != nil {
-				resp.Diagnostics.AddError("Failed to mount directory", err.Error())
-				return
-			}
-			state.Mounts = append(state.Mounts, m)
+		state.Mounts = slices.DeleteFunc(state.Mounts, func(current mountConfigModel) bool {
+			return current.InstancePath.Equal(m.InstancePath)
+		})
+	}
+	for _, m := range mountDifference(plan.Mounts, state.Mounts) {
+		if err := r.client.Mount(ctx, plan.Name.ValueString(), mountConfigToModel(m)); err != nil {
+			resp.Diagnostics.AddError("Failed to mount directory", err.Error())
+			return
 		}
+		state.Mounts = append(state.Mounts, m)
 	}
 
 	refreshDiags := r.refreshState(ctx, plan.Name.ValueString(), &plan)
@@ -826,41 +830,31 @@ func mountConfigToModel(m mountConfigModel) models.Mount {
 	}
 }
 
-func diffMounts(plan, state []mountConfigModel) (toAdd, toRemove []mountConfigModel) {
-	planMap := mountConfigMap(plan)
-	stateMap := mountConfigMap(state)
-
-	for key, current := range stateMap {
-		desired, exists := planMap[key]
-		if !exists {
-			toRemove = append(toRemove, current)
-			continue
-		}
-		if current.ReadOnly.ValueBool() != desired.ReadOnly.ValueBool() {
-			toRemove = append(toRemove, current)
-			toAdd = append(toAdd, desired)
+// Starting with 1.17 the daemon resolves relative targets under the guest
+// home on mount, but umount still looks up the normalized target verbatim.
+func (r *instanceResource) mountTarget(target string) string {
+	if !guestpath.IsAbs(target) {
+		daemon, err := version.NewVersion(r.versions.Daemon)
+		if err == nil && daemon.GreaterThanOrEqual(version.Must(version.NewVersion("1.17.0"))) {
+			return guestpath.Join("/home/ubuntu", target)
 		}
 	}
-
-	for key, desired := range planMap {
-		if _, exists := stateMap[key]; !exists {
-			toAdd = append(toAdd, desired)
-		}
-	}
-
-	return
+	return guestpath.Clean(target)
 }
 
-func mountConfigMap(configs []mountConfigModel) map[string]mountConfigModel {
-	result := make(map[string]mountConfigModel, len(configs))
+func mountDifference(configs, exclude []mountConfigModel) []mountConfigModel {
+	seen := make(map[models.Mount]bool, len(exclude))
+	for _, c := range exclude {
+		seen[mountConfigToModel(c)] = true
+	}
+	var result []mountConfigModel
 	for _, c := range configs {
-		host := c.HostPath.ValueString()
-		instance := c.InstancePath.ValueString()
-		if host == "" || instance == "" {
+		m := mountConfigToModel(c)
+		if m.HostPath == "" || m.InstancePath == "" || seen[m] {
 			continue
 		}
-		key := host + "|" + instance
-		result[key] = c
+		seen[m] = true
+		result = append(result, c)
 	}
 	return result
 }

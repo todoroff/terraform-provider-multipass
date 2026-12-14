@@ -68,6 +68,23 @@ func TestMain(m *testing.M) {
 	os.Exit(m.Run())
 }
 
+func TestUnmountRequiresSpecificTarget(t *testing.T) {
+	c, logPath := recordingClient(t)
+	if err := c.Unmount(context.Background(), "vm", models.Mount{}); err == nil {
+		t.Fatal("unscoped unmount accepted")
+	}
+	if err := c.Unmount(context.Background(), "vm", models.Mount{InstancePath: "/work:ro"}); err == nil {
+		t.Fatal("ambiguous unmount accepted")
+	}
+	if err := c.Unmount(context.Background(), "vm", models.Mount{InstancePath: "/work dir"}); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(logPath)
+	if err != nil || strings.TrimSpace(string(data)) != `["umount","vm:/work dir"]` {
+		t.Fatalf("unexpected commands: %s (%v)", data, err)
+	}
+}
+
 func TestReadOnlyMountRejectedBeforeCLI(t *testing.T) {
 	for _, operation := range []string{"launch", "mount"} {
 		t.Run(operation, func(t *testing.T) {

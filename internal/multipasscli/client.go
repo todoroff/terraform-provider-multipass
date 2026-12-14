@@ -541,17 +541,16 @@ func (c *client) Unmount(ctx context.Context, instance string, mount models.Moun
 		return fmt.Errorf("instance name is required for umount")
 	}
 
-	var args []string
 	if mount.InstancePath == "" {
-		// No path -> unmount all mounts for this instance, per Multipass CLI docs.
-		args = []string{"umount", instance}
-	} else {
-		path := mount.InstancePath
-		target := fmt.Sprintf("%s:%s", instance, path)
-		args = []string{"umount", target}
+		return fmt.Errorf("instance path is required for umount")
+	}
+	// Multiple separators can leave the CLI without a target and cause it
+	// to remove every mount on the instance.
+	if strings.Contains(instance, ":") || strings.Contains(mount.InstancePath, ":") {
+		return fmt.Errorf("cannot safely unmount a target containing a colon")
 	}
 
-	if _, err := c.run(ctx, args...); err != nil {
+	if _, err := c.run(ctx, "umount", instance+":"+mount.InstancePath); err != nil {
 		return err
 	}
 

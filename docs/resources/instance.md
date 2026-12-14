@@ -131,6 +131,8 @@ Disk allocation growth does not guarantee the guest partition and filesystem hav
 
 ### Mounts and cloud-init
 
+Updates remove only the configured mount targets that changed or were removed. Other mounts, including the primary instance's automatic home mount, stay in place.
+
 `mounts.read_only` must be `false` or omitted. The Multipass CLI does not support read-only mounts; setting it to `true` is rejected before launch. A `:ro` suffix is a literal part of a Multipass mount path, not a permissions option.
 
 Creation refuses names that already exist; import those instances explicitly. If launch fails after creating a VM (for example, while mounting), the provider retains it in state and reports the original error so Terraform can replace or destroy it. Do not concurrently create the same instance name outside Terraform.
