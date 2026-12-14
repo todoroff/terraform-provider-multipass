@@ -6,11 +6,13 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/hashicorp/terraform-plugin-framework-validators/stringvalidator"
 	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringplanmodifier"
+	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
 	"github.com/hashicorp/terraform-plugin-framework/types"
 
 	"github.com/todoroff/terraform-provider-multipass/internal/models"
@@ -62,6 +64,7 @@ func (r *aliasResource) Schema(_ context.Context, _ resource.SchemaRequest, resp
 			},
 			"name": schema.StringAttribute{
 				Required:    true,
+				Validators:  []validator.String{stringvalidator.LengthAtLeast(1)},
 				Description: "Alias name accessible on the host.",
 				PlanModifiers: []planmodifier.String{
 					stringplanmodifier.RequiresReplace(),
@@ -69,10 +72,12 @@ func (r *aliasResource) Schema(_ context.Context, _ resource.SchemaRequest, resp
 			},
 			"instance": schema.StringAttribute{
 				Required:    true,
+				Validators:  []validator.String{stringvalidator.LengthAtLeast(1)},
 				Description: "Target Multipass instance.",
 			},
 			"command": schema.StringAttribute{
 				Required:    true,
+				Validators:  []validator.String{stringvalidator.LengthAtLeast(1)},
 				Description: "Command to execute inside the instance.",
 			},
 			"working_directory": schema.StringAttribute{
@@ -158,6 +163,12 @@ func (r *aliasResource) Update(ctx context.Context, req resource.UpdateRequest, 
 	var plan aliasResourceModel
 	resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
 	if resp.Diagnostics.HasError() {
+		return
+	}
+
+	// Values unknown during validation must be checked before deleting the old alias.
+	if !hasStringValue(plan.Name) || !hasStringValue(plan.Instance) || !hasStringValue(plan.Command) {
+		resp.Diagnostics.AddError("Invalid alias", "Alias name, instance and command must be known and non-empty before updating an alias.")
 		return
 	}
 

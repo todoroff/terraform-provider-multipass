@@ -2,11 +2,16 @@ package provider
 
 import (
 	"context"
+	"testing"
+
+	"github.com/hashicorp/terraform-plugin-framework/providerserver"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
+	"github.com/hashicorp/terraform-plugin-go/tfprotov6"
+	"github.com/hashicorp/terraform-plugin-go/tftypes"
+
 	"github.com/todoroff/terraform-provider-multipass/internal/models"
 	"github.com/todoroff/terraform-provider-multipass/internal/multipasscli"
-	"testing"
 )
 
 type contextAliasClient struct {
@@ -29,6 +34,52 @@ func (c *contextAliasClient) CreateAlias(_ context.Context, a models.Alias) erro
 	c.calls = append(c.calls, a.Context+"."+a.Name)
 	return nil
 }
+
+func TestAliasRejectsInvalidArgumentsBeforeDeletion(t *testing.T) {
+	ctx := context.Background()
+	for _, field := range []string{"name", "instance", "command"} {
+		t.Run(field, func(t *testing.T) {
+			client := &contextAliasClient{active: "dev"}
+			r := &aliasResource{client: client}
+			s := resourceSchema(r)
+			values := map[string]any{"name": "shell", "instance": "vm", "command": "ls"}
+			values[field] = ""
+			server := providerserver.NewProtocol6(New("test")())()
+			resp, err := server.ValidateResourceConfig(ctx, &tfprotov6.ValidateResourceConfigRequest{
+				TypeName: "multipass_alias", Config: dynamicValue(t, resourceValue(s, values)),
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			rejected := false
+			for _, d := range resp.Diagnostics {
+				if d.Severity == tfprotov6.DiagnosticSeverityError {
+					rejected = true
+				}
+			}
+			if !rejected {
+				t.Errorf("configuration accepted empty %s", field)
+			}
+
+			// A value may be unknown during validation and resolve to an
+			// empty string only at apply time.
+			state := tfsdk.State{Schema: s, Raw: resourceValue(s, map[string]any{
+				"id": "dev.shell", "name": "shell", "instance": "vm", "context": "dev", "command": "bash",
+			})}
+			values["id"], values["context"] = "dev.shell", "dev"
+			for _, invalid := range []any{"", tftypes.UnknownValue} {
+				values[field] = invalid
+				plan := tfsdk.Plan{Schema: s, Raw: resourceValue(s, values)}
+				update := resource.UpdateResponse{State: state}
+				r.Update(ctx, resource.UpdateRequest{State: state, Plan: plan}, &update)
+				if !update.Diagnostics.HasError() || len(client.calls) != 0 {
+					t.Fatalf("invalid %s mutated aliases: %v, diagnostics: %v", field, client.calls, update.Diagnostics)
+				}
+			}
+		})
+	}
+}
+
 func TestAliasContextOwnership(t *testing.T) {
 	ctx := context.Background()
 	c := &contextAliasClient{active: "prod"}
