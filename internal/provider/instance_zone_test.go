@@ -58,6 +58,14 @@ func TestZoneReplacementPlan(t *testing.T) {
 	}
 }
 
+func TestZoneRequiresNameDuringConfigValidation(t *testing.T) {
+	for _, index := range []string{"0", "2", "002"} {
+		validateInstanceConfig(t, map[string]any{"zone": index}, true)
+	}
+	validateInstanceConfig(t, map[string]any{"zone": "zone2"}, false)
+	validateInstanceConfig(t, map[string]any{"zone": tftypes.UnknownValue}, false)
+}
+
 func TestZoneCreateAndVersionGate(t *testing.T) {
 	for _, tc := range []struct {
 		name     string
@@ -68,6 +76,7 @@ func TestZoneCreateAndVersionGate(t *testing.T) {
 	}{
 		{"explicit", zoneVersions, "zone2", "zone2", false},
 		{"empty", zoneVersions, "", "", true},
+		{"numeric index", zoneVersions, "2", "", true},
 		{"whitespace", zoneVersions, "zone 2", "", true},
 		{"automatic", zoneVersions, tftypes.UnknownValue, "", false},
 		{"old without zones", models.VersionInfo{Client: "1.16.1", Daemon: "1.16.1"}, nil, "", false},

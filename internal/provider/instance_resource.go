@@ -63,7 +63,10 @@ func (r *instanceResource) Schema(ctx context.Context, _ resource.SchemaRequest,
 				Optional: true, Computed: true,
 				Description:   "Availability zone (Multipass client and daemon >= 1.17). Omission lets Multipass choose on creation and retains placement afterward. Changing explicit placement replaces the VM.",
 				PlanModifiers: []planmodifier.String{stringplanmodifier.UseNonNullStateForUnknown(), stringplanmodifier.RequiresReplaceIfConfigured()},
-				Validators:    []validator.String{stringvalidator.RegexMatches(zoneNamePattern, "must be non-empty and contain no whitespace or NUL characters")},
+				Validators: []validator.String{
+					stringvalidator.RegexMatches(zoneNamePattern, "must be non-empty and contain no whitespace or NUL characters"),
+					stringvalidator.RegexMatches(zoneNonDigit, zoneNameHint),
+				},
 			},
 			"id": schema.StringAttribute{
 				Computed: true,
@@ -276,6 +279,10 @@ func (r *instanceResource) Create(ctx context.Context, req resource.CreateReques
 	if !plan.Zone.IsNull() && !plan.Zone.IsUnknown() {
 		if !zoneNamePattern.MatchString(plan.Zone.ValueString()) {
 			resp.Diagnostics.AddAttributeError(path.Root("zone"), "Invalid availability zone", "Zone must be non-empty and contain no whitespace or NUL characters.")
+			return
+		}
+		if !zoneNonDigit.MatchString(plan.Zone.ValueString()) {
+			resp.Diagnostics.AddAttributeError(path.Root("zone"), "Invalid availability zone", zoneNameHint)
 			return
 		}
 		if err := multipasscli.RequireZones(r.versions); err != nil {

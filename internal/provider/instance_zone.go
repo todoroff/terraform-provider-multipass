@@ -10,6 +10,9 @@ import (
 )
 
 var zoneNamePattern = regexp.MustCompile(`^[^\s\p{Z}\x00\x0b\x85]+$`)
+var zoneNonDigit = regexp.MustCompile(`[^0-9]`)
+
+const zoneNameHint = "Use an availability-zone name such as zone2. Multipass interprets purely numeric values as list positions."
 
 func nullableZone(zone string) types.String {
 	if zone == "" {

@@ -74,7 +74,7 @@ See `examples/cloud-init-lab` for a full template-driven setup.
 | Name              | Type    | Required | Description |
 | ----------------- | ------- | -------- | ----------- |
 | `name`            | String  | Yes      | Multipass instance name. Forces recreation. |
-| `zone`            | String  | No       | Availability-zone name. Requires CLI and daemon >= 1.17. Omission chooses automatically at creation and retains placement afterward. Explicit changes force recreation. |
+| `zone`            | String  | No       | Availability-zone name such as `zone2`. Numeric indices are rejected. Requires CLI and daemon >= 1.17. Omission chooses automatically at creation and retains placement afterward. Explicit changes force recreation. |
 | `image`           | String  | No       | Image alias/name. Defaults to provider `default_image` or `lts`. Forces recreation. |
 | `cpus`            | Number  | No       | Positive virtual CPU count. Defaults to 1 at creation; omission retains the current allocation. Changes follow `resize_policy`. |
 | `memory`          | String  | No       | Memory allocation (`1G`, `512M`, or bytes). Defaults to `1G` at creation; omission retains the current allocation. Changes follow `resize_policy`. |
