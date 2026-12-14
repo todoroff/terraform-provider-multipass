@@ -270,10 +270,97 @@ func TestUploadRefreshAfterSameNameInstanceReplacement(t *testing.T) {
 			// A replacement VM may still have the configured parent directory.
 			client.paths = map[string]string{"/shared": "directory", "/shared/other": "keep"}
 			r.Read(ctx, resource.ReadRequest{State: state}, &read)
-			if read.Diagnostics.HasError() || !read.State.Raw.IsNull() {
-				t.Fatalf("missing owned path must be recreated: %s %v", read.State.Raw, read.Diagnostics)
+			if read.Diagnostics.HasError() || read.State.Raw.IsNull() {
+				t.Fatalf("missing owned path lost its recorded destination: %s %v", read.State.Raw, read.Diagnostics)
 			}
-			create()
+			updatePlan := planUploadUpdate(t, read.State, values)
+			if updatePlan.Raw.Equal(read.State.Raw) {
+				t.Fatal("missing payload did not trigger an upload")
+			}
+			update := resource.UpdateResponse{State: read.State}
+			r.Update(ctx, resource.UpdateRequest{State: read.State, Plan: updatePlan}, &update)
+			if update.Diagnostics.HasError() || !update.State.Raw.Equal(state.Raw) || client.paths[owned] == "" || client.paths["/shared/other"] != "keep" {
+				t.Fatalf("unexpected restoration: %v %v %s", client.paths, update.Diagnostics, update.State.Raw)
+			}
+		})
+	}
+}
+
+func TestUploadRestoresOriginalChildAfterSourceRename(t *testing.T) {
+	for _, tc := range []struct {
+		name                 string
+		directory, missingVM bool
+	}{
+		{"missing file", false, false},
+		{"missing directory", true, false},
+		{"missing instance", false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			directory := tc.directory
+			src := filepath.Join(t.TempDir(), "new")
+			paths := map[string]string{"/shared": "directory", "/shared/new": "unrelated"}
+			if directory {
+				if err := os.Mkdir(src, 0o700); err != nil {
+					t.Fatal(err)
+				}
+				paths["/shared/new"] = "directory"
+				paths["/shared/new/payload"] = "unrelated"
+			} else if err := os.WriteFile(src, []byte("uploaded"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			hash, err := hashPath(src, directory)
+			if err != nil {
+				t.Fatal(err)
+			}
+			client := &uploadOwnershipClient{paths: paths}
+			r := &fileUploadResource{client: client, commandTimeout: time.Second}
+			s := resourceSchema(r)
+			// A previous source rename kept writing to /shared/old. Only that child disappeared.
+			state := tfsdk.State{Schema: s, Raw: resourceValue(s, map[string]any{
+				"id": "vm:/shared", "instance": "vm", "destination": "/shared", "source": src,
+				"recursive": directory, "create_parents": true, "content_hash": hash,
+				"resolved_destination": "/shared/old", "directory": directory,
+			})}
+			read := resource.ReadResponse{State: state}
+			if tc.missingVM {
+				r.client = &testClient{getInstance: func(context.Context, string) (*models.Instance, error) {
+					return nil, multipasscli.ErrNotFound
+				}}
+			}
+			r.Read(ctx, resource.ReadRequest{State: state}, &read)
+			if read.Diagnostics.HasError() || read.State.Raw.IsNull() {
+				t.Fatalf("refresh lost ownership of the original path: %v", read.Diagnostics)
+			}
+			// Destroy instead of restoring must not issue an rm against a
+			// replacement guest or a newly occupied path.
+			r.client = client
+			calls := len(client.calls)
+			missing := resource.DeleteResponse{State: read.State}
+			r.Delete(ctx, resource.DeleteRequest{State: read.State}, &missing)
+			if missing.Diagnostics.HasError() || len(client.calls) != calls {
+				t.Fatalf("unexpected guest command on missing upload: %v", client.calls[calls:])
+			}
+			inputs := map[string]any{"instance": "vm", "destination": "/shared", "source": src, "recursive": directory, "create_parents": true}
+			plan := planUploadUpdate(t, read.State, inputs)
+			if plan.Raw.Equal(read.State.Raw) {
+				t.Fatal("missing child did not schedule an update")
+			}
+			update := resource.UpdateResponse{State: read.State}
+			r.Update(ctx, resource.UpdateRequest{State: read.State, Plan: plan}, &update)
+			child := ""
+			if directory {
+				child = "/payload"
+			}
+			if update.Diagnostics.HasError() || !update.State.Raw.Equal(state.Raw) ||
+				paths["/shared/old"+child] != "uploaded" || paths["/shared/new"+child] != "unrelated" {
+				t.Fatalf("wrong path restored: %v %v", paths, update.Diagnostics)
+			}
+			del := resource.DeleteResponse{State: update.State}
+			r.Delete(ctx, resource.DeleteRequest{State: update.State}, &del)
+			if del.Diagnostics.HasError() || paths["/shared/old"] != "" || paths["/shared/new"+child] != "unrelated" {
+				t.Fatalf("wrong path deleted: %v %v", paths, del.Diagnostics)
+			}
 		})
 	}
 }

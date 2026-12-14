@@ -263,7 +263,7 @@ func (r *fileUploadResource) Read(ctx context.Context, req resource.ReadRequest,
 	instance, err := r.client.GetInstance(ctx, state.Instance.ValueString())
 	if err != nil {
 		if errors.Is(err, multipasscli.ErrNotFound) {
-			resp.State.RemoveResource(ctx)
+			recordMissingUpload(ctx, &state, resp)
 			return
 		}
 		resp.Diagnostics.AddError("Failed to verify instance", err.Error())
@@ -292,7 +292,7 @@ func (r *fileUploadResource) Read(ctx context.Context, req resource.ReadRequest,
 			return
 		}
 		if kind == "missing" {
-			resp.State.RemoveResource(ctx)
+			recordMissingUpload(ctx, &state, resp)
 			return
 		}
 		if state.Directory.ValueBool() != (kind == "directory") {
@@ -301,6 +301,18 @@ func (r *fileUploadResource) Read(ctx context.Context, req resource.ReadRequest,
 		}
 	}
 	resp.Diagnostics.Append(resp.State.Set(ctx, &state)...)
+}
+
+// Schedule an update at the exact recorded path, even if the VM itself is
+// being recreated. A fresh create could select a different child after a
+// source rename. An import has no payload to restore.
+func recordMissingUpload(ctx context.Context, state *fileUploadResourceModel, resp *resource.ReadResponse) {
+	if !hasStringValue(state.ResolvedDestination) || (state.Source.IsNull() && state.Content.IsNull()) {
+		resp.State.RemoveResource(ctx)
+		return
+	}
+	state.ContentHash = types.StringNull()
+	resp.Diagnostics.Append(resp.State.Set(ctx, state)...)
 }
 
 func (r *fileUploadResource) Update(ctx context.Context, req resource.UpdateRequest, resp *resource.UpdateResponse) {
@@ -363,6 +375,11 @@ func (r *fileUploadResource) Delete(ctx context.Context, req resource.DeleteRequ
 	instance := state.Instance.ValueString()
 	if legacyRecursiveUpload(&state) {
 		resp.Diagnostics.AddWarning("Legacy upload files retained", fmt.Sprintf("Removed the upload from state without deleting remote files at %s:%s. The old state does not identify which directory belongs to this upload; inspect the guest before removing any retained files manually.", instance, state.Destination.ValueString()))
+		return
+	}
+	// recordMissingUpload kept the path only for restoration. An import can
+	// also lack a hash, but has no configured payload.
+	if state.ContentHash.IsNull() && hasStringValue(state.ResolvedDestination) && (!state.Source.IsNull() || !state.Content.IsNull()) {
 		return
 	}
 	if err := r.resolveLegacyUpload(ctx, &state); err != nil {
