@@ -668,7 +668,7 @@ func (r *instanceResource) Update(ctx context.Context, req resource.UpdateReques
 		state.Primary = plan.Primary
 	}
 
-	if err := r.applyMountChanges(ctx, &state, plan.Mounts); err != nil {
+	if err := r.applyMountChanges(requestCtx, ctx, &state, plan.Mounts); err != nil {
 		resp.Diagnostics.AddError("Failed to update mounts", err.Error())
 		return
 	}

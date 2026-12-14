@@ -6,12 +6,15 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/hashicorp/terraform-plugin-framework/providerserver"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
+	"github.com/hashicorp/terraform-plugin-framework/types"
 	"github.com/hashicorp/terraform-plugin-go/tfprotov6"
 	"github.com/hashicorp/terraform-plugin-go/tftypes"
 	"github.com/todoroff/terraform-provider-multipass/internal/models"
@@ -23,6 +26,7 @@ type auditMountClient struct {
 	calls      []string
 	attached   map[string]string
 	failAfter  string
+	replyDelay time.Duration
 	disabled   bool
 	settingErr error
 }
@@ -50,6 +54,7 @@ func (c *auditMountClient) Unmount(_ context.Context, instance string, mount mod
 	}
 	delete(c.attached, mount.InstancePath)
 	if c.failAfter == "unmount" {
+		time.Sleep(c.replyDelay)
 		return multipasscli.ErrTimeout
 	}
 	return nil
@@ -67,6 +72,7 @@ func (c *auditMountClient) Mount(_ context.Context, instance string, mount model
 		c.attached[mount.InstancePath] = mount.HostPath
 	}
 	if c.failAfter == "mount" {
+		time.Sleep(c.replyDelay)
 		return multipasscli.ErrTimeout
 	}
 	return nil
@@ -379,6 +385,88 @@ func TestMountUpdateRetriesAfterLostReply(t *testing.T) {
 				t.Fatalf("calls=%v attached=%v state=%v diagnostics=%v", c.calls, c.attached, got.Mounts, retry.Diagnostics)
 			}
 		})
+	}
+}
+
+func TestMountUpdateRollbackAfterTimeout(t *testing.T) {
+	for _, step := range []string{"mount", "unmount"} {
+		t.Run(step, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx := context.Background()
+				c := newMountUpdateClient(map[string]string{"/data": "/old", "/manual": "/other"})
+				c.failAfter, c.replyDelay = step, 2*time.Second
+				get := c.getInstance
+				reads := 0
+				c.getInstance = func(ctx context.Context, name string) (*models.Instance, error) {
+					reads++
+					if reads == 2 {
+						deadline, ok := ctx.Deadline()
+						if !ok || ctx.Err() != nil || time.Until(deadline) > 30*time.Second {
+							t.Fatalf("invalid recovery context: %v, %v", ctx.Err(), deadline)
+						}
+					}
+					return get(ctx, name)
+				}
+				r := &instanceResource{client: c, commandTimeout: time.Second}
+				s := resourceSchema(r)
+				typ := s.Type().TerraformType(ctx).(tftypes.Object).AttributeTypes["mounts"].(tftypes.List).ElementType
+				values := resizeValues()
+				values["mounts"] = []tftypes.Value{mountValue(typ, "/old", "/data")}
+				state := tfsdk.State{Schema: s, Raw: resourceValue(s, values)}
+				values["mounts"] = []tftypes.Value{mountValue(typ, "/new", "/data")}
+				failed := resource.UpdateResponse{State: state}
+				r.Update(ctx, resource.UpdateRequest{State: state, Plan: tfsdk.Plan{Schema: s, Raw: resourceValue(s, values)}}, &failed)
+				if !failed.Diagnostics.HasError() || !strings.Contains(failed.Diagnostics.Errors()[0].Detail(), multipasscli.ErrTimeout.Error()) {
+					t.Fatalf("lost original error: %v", failed.Diagnostics)
+				}
+				var partial instanceResourceModel
+				if d := failed.State.Get(ctx, &partial); d.HasError() {
+					t.Fatal(d)
+				}
+				if step == "unmount" && len(partial.Mounts) != 0 ||
+					step == "mount" && (len(partial.Mounts) != 1 || partial.Mounts[0].HostPath.ValueString() != "/new") {
+					t.Fatalf("state after lost %s reply: %v", step, partial.Mounts)
+				}
+				c.failAfter = ""
+				read := resource.ReadResponse{State: failed.State}
+				r.Read(ctx, resource.ReadRequest{State: failed.State}, &read)
+				rollback := resource.UpdateResponse{State: read.State}
+				r.Update(ctx, resource.UpdateRequest{State: read.State, Plan: tfsdk.Plan{Schema: s, Raw: state.Raw}}, &rollback)
+				if read.Diagnostics.HasError() || rollback.Diagnostics.HasError() ||
+					!reflect.DeepEqual(c.attached, map[string]string{"/data": "/old", "/manual": "/other"}) {
+					t.Fatalf("rollback: calls=%v attached=%v diagnostics=%v %v", c.calls, c.attached, read.Diagnostics, rollback.Diagnostics)
+				}
+			})
+		})
+	}
+}
+
+func TestMountFailureOnlyRecordsConfirmedChanges(t *testing.T) {
+	c := newMountUpdateClient(map[string]string{"/data": "/manual"})
+	r := &instanceResource{client: c}
+	ctx := context.Background()
+	model := instanceResourceModel{Name: types.StringValue("vm")}
+	addition := mountConfigModel{HostPath: types.StringValue("/new"), InstancePath: types.StringValue("/data")}
+	if err := r.reconcileMountFailure(ctx, &model, &addition, multipasscli.ErrTimeout); !errors.Is(err, multipasscli.ErrTimeout) || len(model.Mounts) != 0 {
+		t.Fatalf("adopted a conflicting source: %v %v", model.Mounts, err)
+	}
+	model.Mounts = []mountConfigModel{addition}
+	c.getInstance = func(context.Context, string) (*models.Instance, error) {
+		return nil, errors.New("info unavailable")
+	}
+	err := r.reconcileMountFailure(ctx, &model, nil, multipasscli.ErrTimeout)
+	if !errors.Is(err, multipasscli.ErrTimeout) || !strings.Contains(err.Error(), "info unavailable") || len(model.Mounts) != 1 {
+		t.Fatalf("lost ownership or original error after failed verification: %v %v", model.Mounts, err)
+	}
+	c.getInstance = func(context.Context, string) (*models.Instance, error) {
+		t.Fatal("unexpected verification after cancellation or failure to start")
+		return nil, nil
+	}
+	cancelled, cancel := context.WithCancel(ctx)
+	cancel()
+	if r.reconcileMountFailure(cancelled, &model, nil, multipasscli.ErrTimeout) != multipasscli.ErrTimeout ||
+		r.reconcileMountFailure(ctx, &model, nil, multipasscli.ErrNotStarted) != multipasscli.ErrNotStarted {
+		t.Fatal("lost original error when verification was skipped")
 	}
 }
 

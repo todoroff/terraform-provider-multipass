@@ -2,16 +2,19 @@ package provider
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/todoroff/terraform-provider-multipass/internal/models"
+	"github.com/todoroff/terraform-provider-multipass/internal/multipasscli"
 )
 
 // A target identifies one daemon mount, even when two blocks use the same source.
@@ -57,7 +60,7 @@ func (r *instanceResource) validateMounts(mounts []mountConfigModel) diag.Diagno
 func (r *instanceResource) recoverLaunchMounts(ctx context.Context, state *instanceResourceModel) error {
 	requested := state.Mounts
 	state.Mounts = []mountConfigModel{}
-	return r.applyMountChanges(ctx, state, requested)
+	return r.applyMountChanges(ctx, ctx, state, requested)
 }
 
 func (r *instanceResource) inspectMounts(ctx context.Context, name string) (map[string]models.Mount, error) {
@@ -86,9 +89,36 @@ func (r *instanceResource) inspectMounts(ctx context.Context, name string) (map[
 	return attached, nil
 }
 
-// A timed-out CLI command may already have taken effect. Check the live
-// targets before retrying and record each confirmed change in partial state.
-func (r *instanceResource) applyMountChanges(ctx context.Context, state *instanceResourceModel, desired []mountConfigModel) error {
+func (r *instanceResource) dropMissingMounts(state *instanceResourceModel, attached map[string]models.Mount) {
+	state.Mounts = slices.DeleteFunc(state.Mounts, func(config mountConfigModel) bool {
+		_, present := attached[r.mountTarget(config.InstancePath.ValueString())]
+		return !present
+	})
+}
+
+// A failed CLI call can already have changed the daemon. A retry may revert
+// the configuration, so record the actual outcome before returning the error.
+func (r *instanceResource) reconcileMountFailure(requestCtx context.Context, state *instanceResourceModel, addition *mountConfigModel, cause error) error {
+	if requestCtx.Err() != nil || errors.Is(cause, multipasscli.ErrNotStarted) {
+		return cause
+	}
+	ctx, cancel := context.WithTimeout(requestCtx, 30*time.Second)
+	defer cancel()
+	attached, err := r.inspectMounts(ctx, state.Name.ValueString())
+	if err != nil {
+		return fmt.Errorf("%w (could not confirm mount changes: %v)", cause, err)
+	}
+	r.dropMissingMounts(state, attached)
+	if addition != nil {
+		mount := mountConfigToModel(*addition)
+		if r.sameMountSourceAndMode(attached[r.mountTarget(mount.InstancePath)], mount) {
+			state.Mounts = append(state.Mounts, *addition)
+		}
+	}
+	return cause
+}
+
+func (r *instanceResource) applyMountChanges(requestCtx, ctx context.Context, state *instanceResourceModel, desired []mountConfigModel) error {
 	if slices.Equal(state.Mounts, desired) {
 		return nil
 	}
@@ -99,10 +129,7 @@ func (r *instanceResource) applyMountChanges(ctx context.Context, state *instanc
 	}
 	// Compute additions from confirmed mounts. A missing target must be
 	// restored even when its configuration is unchanged.
-	state.Mounts = slices.DeleteFunc(state.Mounts, func(config mountConfigModel) bool {
-		_, present := attached[r.mountTarget(config.InstancePath.ValueString())]
-		return !present
-	})
+	r.dropMissingMounts(state, attached)
 	// Older state may contain two spellings of a target that is still wanted.
 	replacements := make(map[string]models.Mount, len(desired))
 	for _, config := range desired {
@@ -120,7 +147,7 @@ func (r *instanceResource) applyMountChanges(ctx context.Context, state *instanc
 			}
 			// A daemon upgrade can leave the original relative key in its mount table.
 			if err := r.client.Unmount(ctx, name, existing); err != nil {
-				return fmt.Errorf("unmounting %q on %q: %w", existing.InstancePath, name, err)
+				return r.reconcileMountFailure(requestCtx, state, nil, fmt.Errorf("unmounting %q on %q: %w", existing.InstancePath, name, err))
 			}
 			delete(attached, target)
 		}
@@ -145,7 +172,7 @@ func (r *instanceResource) applyMountChanges(ctx context.Context, state *instanc
 			}
 		} else {
 			if err := r.client.Mount(ctx, name, mount); err != nil {
-				return fmt.Errorf("mounting %q on %q at %q: %w", mount.HostPath, name, target, err)
+				return r.reconcileMountFailure(requestCtx, state, &config, fmt.Errorf("mounting %q on %q at %q: %w", mount.HostPath, name, target, err))
 			}
 			attached[target] = mount
 		}

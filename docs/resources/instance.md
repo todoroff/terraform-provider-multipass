@@ -143,6 +143,8 @@ When the mount configuration changes, the provider checks all configured targets
 
 Multipass hides saved mount definitions while `local.privileged-mounts` is disabled. If the mount list is empty and the provider cannot confirm that mounts are enabled, mount changes stop and Terraform retains the recorded mounts.
 
+After a mount or unmount command fails during an update, the provider allows up to 30 additional seconds to check the result, subject to request cancellation. It records confirmed changes so you can retry or revert the configuration. The original error is still reported.
+
 After a launch timeout, the provider checks the recovered VM for configured mounts and attaches missing ones. If the mount list cannot be read or a target is already occupied by another source, creation reports an error and retains the VM for cleanup.
 
 `mounts.read_only` must be `false` or omitted. The Multipass CLI does not support read-only mounts; setting it to `true` is rejected before launch. A `:ro` suffix is a literal part of a Multipass mount path, not a permissions option.
