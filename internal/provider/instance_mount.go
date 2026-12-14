@@ -14,10 +14,29 @@ import (
 	"github.com/todoroff/terraform-provider-multipass/internal/models"
 )
 
+// A target identifies one daemon mount, even when two blocks use the same source.
+func (r *instanceResource) validateMountTargets(mounts []mountConfigModel) diag.Diagnostics {
+	var diags diag.Diagnostics
+	seen := make(map[string]int, len(mounts))
+	for i, mount := range mounts {
+		if !hasStringValue(mount.InstancePath) {
+			continue
+		}
+		target := r.mountTarget(mount.InstancePath.ValueString())
+		if previous, ok := seen[target]; ok {
+			diags.AddAttributeError(path.Root("mounts").AtListIndex(i).AtName("instance_path"), "Duplicate mount target",
+				fmt.Sprintf("This path and mounts[%d].instance_path both refer to %q. Use a single mount block for each target.", previous, target))
+		} else {
+			seen[target] = i
+		}
+	}
+	return diags
+}
+
 // Configuration validators defer unknown values. Check the resolved plan
 // before launching a VM or changing any existing VM settings.
-func validateMounts(mounts []mountConfigModel) diag.Diagnostics {
-	var diags diag.Diagnostics
+func (r *instanceResource) validateMounts(mounts []mountConfigModel) diag.Diagnostics {
+	diags := r.validateMountTargets(mounts)
 	for i, mount := range mounts {
 		p := path.Root("mounts").AtListIndex(i)
 		if !hasStringValue(mount.HostPath) {
@@ -38,7 +57,7 @@ func validateMounts(mounts []mountConfigModel) diag.Diagnostics {
 func (r *instanceResource) recoverLaunchMounts(ctx context.Context, state *instanceResourceModel) error {
 	requested := state.Mounts
 	state.Mounts = []mountConfigModel{}
-	return r.applyMountChanges(ctx, state, nil, requested)
+	return r.applyMountChanges(ctx, state, requested)
 }
 
 func (r *instanceResource) inspectMounts(ctx context.Context, name string) (map[string]models.Mount, error) {
@@ -58,14 +77,20 @@ func (r *instanceResource) inspectMounts(ctx context.Context, name string) (map[
 	}
 	attached := make(map[string]models.Mount, len(instance.Mounts))
 	for _, mount := range instance.Mounts {
-		attached[r.mountTarget(mount.InstancePath)] = mount
+		target := r.mountTarget(mount.InstancePath)
+		if previous, ok := attached[target]; ok {
+			return nil, fmt.Errorf("cannot distinguish mount targets %q and %q reported by %q", previous.InstancePath, mount.InstancePath, name)
+		}
+		attached[target] = mount
 	}
 	return attached, nil
 }
 
 // A timed-out CLI command may already have taken effect. Check the live
 // targets before retrying and record each confirmed change in partial state.
-func (r *instanceResource) applyMountChanges(ctx context.Context, state *instanceResourceModel, remove, add []mountConfigModel) error {
+func (r *instanceResource) applyMountChanges(ctx context.Context, state *instanceResourceModel, desired []mountConfigModel) error {
+	remove := mountDifference(state.Mounts, desired)
+	add := mountDifference(desired, state.Mounts)
 	if len(remove) == 0 && len(add) == 0 {
 		return nil
 	}
@@ -74,8 +99,9 @@ func (r *instanceResource) applyMountChanges(ctx context.Context, state *instanc
 	if err != nil {
 		return err
 	}
-	replacements := make(map[string]models.Mount, len(add))
-	for _, config := range add {
+	// Older state may contain two spellings of a target that is still wanted.
+	replacements := make(map[string]models.Mount, len(desired))
+	for _, config := range desired {
 		mount := mountConfigToModel(config)
 		replacements[r.mountTarget(mount.InstancePath)] = mount
 	}

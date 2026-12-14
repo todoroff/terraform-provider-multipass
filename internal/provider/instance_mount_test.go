@@ -420,3 +420,108 @@ func TestEmptyMountPathsRejectedBeforeMutation(t *testing.T) {
 		})
 	}
 }
+
+func TestDuplicateMountTargets(t *testing.T) {
+	for _, tc := range []struct {
+		name, daemon, first, second string
+		duplicate                   bool
+	}{
+		{"same spelling", "1.16.1", "/data", "/data", true},
+		{"trailing slash", "1.16.1", "/data", "/data/", true},
+		{"clean path", "1.17.0", "/data", "/work/../data", true},
+		{"guest home", "1.17.0", "project", "/home/ubuntu/project", true},
+		{"older daemon", "1.16.1", "project", "/home/ubuntu/project", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			c := newMountUpdateClient(map[string]string{tc.first: "/host"})
+			c.launchInstance = func(context.Context, models.LaunchOptions) error {
+				t.Fatal("launched with duplicate targets")
+				return nil
+			}
+			c.listInstances = func(context.Context, bool) ([]models.Instance, error) {
+				t.Fatal("contacted daemon before checking duplicate mount targets")
+				return nil, nil
+			}
+			r := &instanceResource{client: c, commandTimeout: time.Second, versions: models.VersionInfo{Client: "1.17.0", Daemon: tc.daemon}}
+			s := resourceSchema(r)
+			typ := s.Type().TerraformType(ctx).(tftypes.Object).AttributeTypes["mounts"].(tftypes.List).ElementType
+			first := mountValue(typ, "/host", tc.first)
+			values := resizeValues()
+			values["mounts"] = []tftypes.Value{first}
+			state := tfsdk.State{Schema: s, Raw: resourceValue(s, values)}
+			values["mounts"] = []tftypes.Value{first, mountValue(typ, "/host", tc.second)}
+			plan := tfsdk.Plan{Schema: s, Raw: resourceValue(s, values)}
+			check := resource.ModifyPlanResponse{}
+			r.ModifyPlan(ctx, resource.ModifyPlanRequest{Plan: plan, Config: tfsdk.Config{Schema: s, Raw: plan.Raw}, State: state}, &check)
+			if check.Diagnostics.HasError() != tc.duplicate {
+				t.Fatalf("plan diagnostics=%v", check.Diagnostics)
+			}
+			if !tc.duplicate {
+				return
+			}
+			create := resource.CreateResponse{State: tfsdk.State{Schema: s}}
+			r.Create(ctx, resource.CreateRequest{Plan: plan}, &create)
+			update := resource.UpdateResponse{State: state}
+			r.Update(ctx, resource.UpdateRequest{State: state, Plan: plan}, &update)
+			if !create.Diagnostics.HasError() || !update.Diagnostics.HasError() || len(c.calls) > 0 || !update.State.Raw.Equal(state.Raw) {
+				t.Fatalf("calls=%v create=%v update=%v", c.calls, create.Diagnostics, update.Diagnostics)
+			}
+		})
+	}
+}
+
+func TestMountPlanDefersUnknownTargets(t *testing.T) {
+	ctx := context.Background()
+	r := &instanceResource{versions: zoneVersions}
+	s := resourceSchema(r)
+	typ := s.Type().TerraformType(ctx).(tftypes.Object).AttributeTypes["mounts"].(tftypes.List).ElementType
+	for _, mounts := range []any{tftypes.UnknownValue, []tftypes.Value{tftypes.NewValue(typ, tftypes.UnknownValue), mountValue(typ, "/host", "/data")}} {
+		values := resizeValues()
+		values["mounts"] = mounts
+		raw := resourceValue(s, values)
+		resp := resource.ModifyPlanResponse{}
+		r.ModifyPlan(ctx, resource.ModifyPlanRequest{
+			Plan: tfsdk.Plan{Schema: s, Raw: raw}, Config: tfsdk.Config{Schema: s, Raw: raw},
+			State: tfsdk.State{Schema: s, Raw: tftypes.NewValue(raw.Type(), nil)},
+		}, &resp)
+		if resp.Diagnostics.HasError() {
+			t.Fatal(resp.Diagnostics)
+		}
+	}
+}
+
+func TestRemovingDuplicateMountBlockKeepsDesiredTarget(t *testing.T) {
+	ctx := context.Background()
+	c := newMountUpdateClient(map[string]string{"/data": "/host"})
+	r := &instanceResource{client: c, commandTimeout: time.Second}
+	s := resourceSchema(r)
+	typ := s.Type().TerraformType(ctx).(tftypes.Object).AttributeTypes["mounts"].(tftypes.List).ElementType
+	values := resizeValues()
+	keep := mountValue(typ, "/host", "/data")
+	values["mounts"] = []tftypes.Value{keep, mountValue(typ, "/host", "/data/")}
+	state := tfsdk.State{Schema: s, Raw: resourceValue(s, values)}
+	values["mounts"] = []tftypes.Value{keep}
+	resp := resource.UpdateResponse{State: state}
+	r.Update(ctx, resource.UpdateRequest{State: state, Plan: tfsdk.Plan{Schema: s, Raw: resourceValue(s, values)}}, &resp)
+	var got instanceResourceModel
+	if resp.Diagnostics.HasError() || len(c.calls) != 0 || resp.State.Get(ctx, &got).HasError() || len(got.Mounts) != 1 {
+		t.Fatalf("calls=%v mounts=%v diagnostics=%v", c.calls, got.Mounts, resp.Diagnostics)
+	}
+}
+
+func TestMountUpdateRejectsAmbiguousDaemonTargets(t *testing.T) {
+	ctx := context.Background()
+	c := newMountUpdateClient(map[string]string{"project": "/host", "/home/ubuntu/project": "/host"})
+	r := &instanceResource{client: c, versions: zoneVersions, commandTimeout: time.Second}
+	s := resourceSchema(r)
+	typ := s.Type().TerraformType(ctx).(tftypes.Object).AttributeTypes["mounts"].(tftypes.List).ElementType
+	values := resizeValues()
+	values["mounts"] = []tftypes.Value{mountValue(typ, "/host", "project")}
+	state := tfsdk.State{Schema: s, Raw: resourceValue(s, values)}
+	resp := resource.UpdateResponse{State: state}
+	r.Update(ctx, resource.UpdateRequest{State: state, Plan: tfsdk.Plan{Schema: s, Raw: resourceValue(s, resizeValues())}}, &resp)
+	if !resp.Diagnostics.HasError() || len(c.calls) != 0 || !resp.State.Raw.Equal(state.Raw) {
+		t.Fatalf("calls=%v diagnostics=%v", c.calls, resp.Diagnostics)
+	}
+}

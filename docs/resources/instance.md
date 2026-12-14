@@ -135,7 +135,7 @@ Disk allocation growth does not guarantee the guest partition and filesystem hav
 
 ### Mounts and cloud-init
 
-Both `mounts.host_path` and `mounts.instance_path` must be non-empty. The provider checks them before creating or updating the VM.
+Both `mounts.host_path` and `mounts.instance_path` must be non-empty. Each target must be unique after path normalization. For example, `/data` and `/data/` refer to the same target. On Multipass 1.17+, `project` and `/home/ubuntu/project` also refer to the same target.
 
 The default local daemon can report a symlinked mount source by its resolved path. The provider recognizes that path during updates and launch recovery. With `server_address` or `MULTIPASS_SERVER_ADDRESS` set, use the canonical source path on the daemon host because symlinks on the Terraform host may point elsewhere.
 

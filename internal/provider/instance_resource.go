@@ -282,7 +282,7 @@ func (r *instanceResource) Create(ctx context.Context, req resource.CreateReques
 		resp.Diagnostics.AddAttributeError(path.Root("name"), "Invalid instance name", "Instance name must be known and non-empty before launch.")
 		return
 	}
-	resp.Diagnostics.Append(validateMounts(plan.Mounts)...)
+	resp.Diagnostics.Append(r.validateMounts(plan.Mounts)...)
 	if resp.Diagnostics.HasError() {
 		return
 	}
@@ -613,7 +613,7 @@ func (r *instanceResource) Update(ctx context.Context, req resource.UpdateReques
 	if resp.Diagnostics.HasError() {
 		return
 	}
-	resp.Diagnostics.Append(validateMounts(plan.Mounts)...)
+	resp.Diagnostics.Append(r.validateMounts(plan.Mounts)...)
 	if resp.Diagnostics.HasError() {
 		return
 	}
@@ -668,9 +668,7 @@ func (r *instanceResource) Update(ctx context.Context, req resource.UpdateReques
 		state.Primary = plan.Primary
 	}
 
-	remove := mountDifference(state.Mounts, plan.Mounts)
-	add := mountDifference(plan.Mounts, state.Mounts)
-	if err := r.applyMountChanges(ctx, &state, remove, add); err != nil {
+	if err := r.applyMountChanges(ctx, &state, plan.Mounts); err != nil {
 		resp.Diagnostics.AddError("Failed to update mounts", err.Error())
 		return
 	}

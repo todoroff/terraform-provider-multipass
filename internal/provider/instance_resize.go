@@ -47,7 +47,22 @@ func equalSize(a, b types.String) bool {
 }
 
 func (r *instanceResource) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
-	if !req.Plan.Raw.IsNull() && r.client != nil {
+	if req.Plan.Raw.IsNull() {
+		return
+	}
+	// Check known targets before Terraform can replace an existing VM.
+	// Dynamic blocks can leave the entire list unknown until apply.
+	var mounts types.List
+	resp.Diagnostics.Append(req.Plan.GetAttribute(ctx, path.Root("mounts"), &mounts)...)
+	if !mounts.IsUnknown() && !mounts.IsNull() {
+		var configs []mountConfigModel
+		resp.Diagnostics.Append(mounts.ElementsAs(ctx, &configs, true)...)
+		resp.Diagnostics.Append(r.validateMountTargets(configs)...)
+	}
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	if r.client != nil {
 		var zone types.String
 		resp.Diagnostics.Append(req.Config.GetAttribute(ctx, path.Root("zone"), &zone)...)
 		if !resp.Diagnostics.HasError() && !zone.IsNull() {
@@ -57,7 +72,7 @@ func (r *instanceResource) ModifyPlan(ctx context.Context, req resource.ModifyPl
 			return
 		}
 	}
-	if req.State.Raw.IsNull() || req.Plan.Raw.IsNull() {
+	if req.State.Raw.IsNull() {
 		return
 	}
 	var plan, state, config instanceResourceModel
