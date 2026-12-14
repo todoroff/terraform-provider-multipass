@@ -5,7 +5,32 @@ import (
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
+
+	"github.com/todoroff/terraform-provider-multipass/internal/models"
 )
+
+func TestFindBlueprintKeys(t *testing.T) {
+	for _, tc := range []struct {
+		name, payload string
+	}{
+		{"1.13-1.15", `{"blueprints":{"docker":{"release":"Docker","aliases":["dock"]}}}`},
+		{"1.16", `{"blueprints (deprecated)":{"docker":{"release":"Docker","aliases":["dock"]}}}`},
+		{"both keys", `{"blueprints":{"docker":{"release":"old"}},"blueprints (deprecated)":{"docker":{"release":"Docker","aliases":["dock"]}}}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var resp findResponse
+			if err := json.Unmarshal([]byte(tc.payload), &resp); err != nil {
+				t.Fatal(err)
+			}
+			want := []models.Image{{
+				Name: "docker", Aliases: []string{"dock"}, Release: "Docker", Description: "Docker", Kind: models.ImageKindBlueprint,
+			}}
+			if diff := cmp.Diff(want, resp.toModel()); diff != "" {
+				t.Fatalf("blueprints (-want +got): %s", diff)
+			}
+		})
+	}
+}
 
 func TestListResponseToModel(t *testing.T) {
 	payload := []byte(`{
