@@ -11,6 +11,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
+	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
 	"github.com/hashicorp/terraform-plugin-framework/types"
 	"github.com/todoroff/terraform-provider-multipass/internal/models"
 	"github.com/todoroff/terraform-provider-multipass/internal/multipasscli"
@@ -164,7 +165,7 @@ func desiredAllocations(plan *instanceResourceModel, current models.InstanceReso
 	return want, nil
 }
 
-func (r *instanceResource) resizeInstance(requestCtx, ctx context.Context, plan, state *instanceResourceModel) (diags diag.Diagnostics) {
+func (r *instanceResource) resizeInstance(requestCtx, ctx context.Context, config tfsdk.Config, plan, state *instanceResourceModel) (diags diag.Diagnostics) {
 	name := plan.Name.ValueString()
 	current, err := r.client.GetInstanceResources(ctx, name)
 	if err != nil {
@@ -180,6 +181,19 @@ func (r *instanceResource) resizeInstance(requestCtx, ctx context.Context, plan,
 	}
 	if current.EqualValues(want) {
 		applyAllocations(plan, current)
+		return
+	}
+	// A known value copied from prior state must match the applied plan, but
+	// it does not authorize restoring an allocation the user omitted.
+	var configured instanceResourceModel
+	diags.Append(config.Get(ctx, &configured)...)
+	if diags.HasError() {
+		return
+	}
+	if (configured.CPUs.IsNull() && current.CPUs != want.CPUs) ||
+		(configured.Memory.IsNull() && current.MemoryBytes != want.MemoryBytes) ||
+		(configured.Disk.IsNull() && current.DiskBytes != want.DiskBytes) {
+		diags.AddError("Unconfigured instance allocation changed", "An allocation omitted from configuration changed after planning. Run Terraform plan again to retain the current allocations before updating this instance.")
 		return
 	}
 	if plan.ResizePolicy.ValueString() == "replace" {

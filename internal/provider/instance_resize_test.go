@@ -224,12 +224,52 @@ func updateWithFixture(t *testing.T, ctx context.Context, f *resizeFixture, chan
 		values[k] = v
 	}
 	resp := resource.UpdateResponse{State: state}
-	r.Update(ctx, resource.UpdateRequest{State: state, Plan: tfsdk.Plan{Schema: s, Raw: resourceValue(s, values)}}, &resp)
+	raw := resourceValue(s, values)
+	r.Update(ctx, resource.UpdateRequest{State: state, Plan: tfsdk.Plan{Schema: s, Raw: raw}, Config: tfsdk.Config{Schema: s, Raw: raw}}, &resp)
 	var result instanceResourceModel
 	if d := resp.State.Get(context.Background(), &result); d.HasError() {
 		t.Fatal(d)
 	}
 	return result, resp
+}
+
+func TestResizeProtectsOmittedAllocationsChangedAfterPlanning(t *testing.T) {
+	for _, field := range []string{"cpus", "memory", "disk"} {
+		t.Run(field, func(t *testing.T) {
+			ctx := context.Background()
+			f := newResizeFixture()
+			r := &instanceResource{client: f.client, commandTimeout: time.Second}
+			s := resourceSchema(r)
+			values := resizeValues()
+			state := tfsdk.State{Schema: s, Raw: resourceValue(s, values)}
+			values["auto_recover"] = true
+			// A plan modifier copied the prior allocation into the saved plan.
+			plan := tfsdk.Plan{Schema: s, Raw: resourceValue(s, values)}
+			delete(values, field)
+			config := tfsdk.Config{Schema: s, Raw: resourceValue(s, values)}
+			switch field {
+			case "cpus":
+				f.alloc.CPUs = 4
+			case "memory":
+				f.alloc.MemoryBytes = 4 << 30
+			case "disk":
+				f.alloc.DiskBytes = 8 << 30
+			}
+			resp := resource.UpdateResponse{State: state}
+			r.Update(ctx, resource.UpdateRequest{State: state, Plan: plan, Config: config}, &resp)
+			if !resp.Diagnostics.HasError() || len(f.commands) != 0 {
+				t.Fatalf("commands=%v, diagnostics=%v", f.commands, resp.Diagnostics)
+			}
+			var got instanceResourceModel
+			if d := resp.State.Get(ctx, &got); d.HasError() {
+				t.Fatal(d)
+			}
+			alloc, err := desiredAllocations(&got, models.InstanceResources{})
+			if err != nil || !alloc.EqualValues(f.alloc) || got.AutoRecover.ValueBool() {
+				t.Fatalf("state did not retain the observed allocation: %+v, %v", got, err)
+			}
+		})
+	}
 }
 
 func TestResizeLifecycle(t *testing.T) {
@@ -326,7 +366,8 @@ func TestResizeRetrySkipsAlreadyAppliedAllocations(t *testing.T) {
 		values[k] = v
 	}
 	resp := resource.UpdateResponse{State: first.State}
-	r.Update(context.Background(), resource.UpdateRequest{State: first.State, Plan: tfsdk.Plan{Schema: s, Raw: resourceValue(s, values)}}, &resp)
+	raw := resourceValue(s, values)
+	r.Update(context.Background(), resource.UpdateRequest{State: first.State, Plan: tfsdk.Plan{Schema: s, Raw: raw}, Config: tfsdk.Config{Schema: s, Raw: raw}}, &resp)
 	if resp.Diagnostics.HasError() {
 		t.Fatal(resp.Diagnostics)
 	}

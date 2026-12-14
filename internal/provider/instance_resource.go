@@ -595,7 +595,7 @@ func (r *instanceResource) Update(ctx context.Context, req resource.UpdateReques
 			return
 		}
 	}
-	resp.Diagnostics.Append(r.resizeInstance(requestCtx, ctx, &plan, &state)...)
+	resp.Diagnostics.Append(r.resizeInstance(requestCtx, ctx, req.Config, &plan, &state)...)
 	if resp.Diagnostics.HasError() {
 		return
 	}

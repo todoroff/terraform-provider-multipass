@@ -117,7 +117,9 @@ In-place resizing gracefully stops a running instance, changes its allocations, 
 
 **Upgrade behavior:** CPU, memory, and disk changes now default to in-place resizing. Set `resize_policy = "replace"` to retain the previous replacement behavior. Replacement removes the existing VM and its data through Terraform's normal lifecycle; `lifecycle.prevent_destroy` can block it. Name, image, networks, and cloud-init changes still require replacement regardless of the resize policy.
 
-Removing `cpus`, `memory`, or `disk` from an existing resource keeps its allocation. Refresh and import read configured allocations from Multipass, including while stopped. Sizes support bytes and binary units (`K`, `M`, `G`, `T`, including `KB`/`KiB` forms); decimal unit values are floored to whole bytes. Values must be positive and fit in a signed 64-bit byte count. Multipass may impose additional driver or image limits.
+Removing `cpus`, `memory`, or `disk` from an existing resource keeps its allocation. If an omitted allocation changes after planning, the provider stops the update before modifying the VM. Run a fresh plan to pick up the current allocation.
+
+Refresh and import read configured allocations from Multipass, including while stopped. Sizes support bytes and binary units (`K`, `M`, `G`, `T`, including `KB`/`KiB` forms). Decimal unit values are floored to whole bytes. Values must be positive and fit in a signed 64-bit byte count. Multipass may impose additional driver or image limits.
 
 **Readback precision:** Multipass currently rounds memory and disk settings to one decimal place, even with `get --raw`. The provider retains a known configured size when it matches that rounded report. Newly discovered sizes, including imports, are recorded as byte estimates derived from the report. External changes within the same rounding interval cannot be detected. Disk-shrink preflight uses the retained allocation or reported estimate; Multipass independently rejects any shrink that this limited readback cannot identify.
 
