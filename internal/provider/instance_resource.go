@@ -479,6 +479,7 @@ func (r *instanceResource) Read(ctx context.Context, req resource.ReadRequest, r
 		}
 	}
 
+	fromList := false
 	if err != nil {
 		if errors.Is(err, multipasscli.ErrNotFound) {
 			tflog.Info(ctx, "Multipass instance no longer exists", map[string]any{"name": name})
@@ -490,6 +491,7 @@ func (r *instanceResource) Read(ctx context.Context, req resource.ReadRequest, r
 		// queries the daemon, same as refreshState does.
 		tflog.Warn(ctx, "multipass info failed in Read, falling back to list", map[string]any{"name": name, "error": err.Error()})
 		instance, err = r.getInstanceFromList(ctx, name)
+		fromList = true
 		if err != nil {
 			resp.Diagnostics.AddError("Failed to read instance", err.Error())
 			return
@@ -504,6 +506,7 @@ func (r *instanceResource) Read(ctx context.Context, req resource.ReadRequest, r
 			resp.Diagnostics.AddWarning("Failed to auto-recover soft-deleted instance", recErr.Error())
 		} else {
 			instance, err = r.client.GetInstance(ctx, name)
+			fromList = false
 			if err != nil {
 				resp.Diagnostics.AddError("Failed to read instance after auto-recover", err.Error())
 				return
@@ -526,7 +529,7 @@ func (r *instanceResource) Read(ctx context.Context, req resource.ReadRequest, r
 
 	// Ensure id is always set — important after import where only name is populated.
 	state.ID = types.StringValue(name)
-	resp.Diagnostics.Append(applyInstanceToModel(ctx, instance, &state)...)
+	resp.Diagnostics.Append(applyInstanceToModel(ctx, instance, &state, fromList)...)
 	if strings.EqualFold(instance.State, "Unavailable") {
 		resp.Diagnostics.AddWarning("Instance zone unavailable", "Retaining the instance and its last known allocations until its zone is re-enabled.")
 	} else {
@@ -632,6 +635,8 @@ func (r *instanceResource) Update(ctx context.Context, req resource.UpdateReques
 		state.Mounts = append(state.Mounts, m)
 	}
 
+	// A list-only refresh cannot resolve these computed plan values.
+	plan.ImageRelease, plan.SnapshotCount = state.ImageRelease, state.SnapshotCount
 	refreshDiags := r.refreshState(ctx, plan.Name.ValueString(), &plan)
 	resp.Diagnostics.Append(refreshDiags...)
 	if resp.Diagnostics.HasError() {
@@ -676,6 +681,7 @@ func (r *instanceResource) ImportState(ctx context.Context, req resource.ImportS
 func (r *instanceResource) refreshState(ctx context.Context, name string, model *instanceResourceModel) diag.Diagnostics {
 	var diags diag.Diagnostics
 	instance, err := r.client.GetInstance(ctx, name)
+	fromList := err != nil
 	if err != nil {
 		// multipass info failed (requires SSH). Fall back to multipass list
 		// which only queries the daemon. This populates core attributes
@@ -697,7 +703,7 @@ func (r *instanceResource) refreshState(ctx context.Context, name string, model 
 
 	model.ID = types.StringValue(name)
 	model.Name = types.StringValue(name)
-	diags.Append(applyInstanceToModel(ctx, instance, model)...)
+	diags.Append(applyInstanceToModel(ctx, instance, model, fromList)...)
 	if !strings.EqualFold(instance.State, "Unavailable") {
 		diags.Append(r.refreshAllocations(ctx, name, model)...)
 	}
@@ -718,7 +724,7 @@ func (r *instanceResource) getInstanceFromList(ctx context.Context, name string)
 	return nil, fmt.Errorf("instance %q not found in list", name)
 }
 
-func applyInstanceToModel(ctx context.Context, instance *models.Instance, model *instanceResourceModel) diag.Diagnostics {
+func applyInstanceToModel(ctx context.Context, instance *models.Instance, model *instanceResourceModel, fromList bool) diag.Diagnostics {
 	var diags diag.Diagnostics
 
 	model.State = types.StringValue(instance.State)
@@ -727,8 +733,10 @@ func applyInstanceToModel(ctx context.Context, instance *models.Instance, model 
 		return diags
 	}
 	model.Release = types.StringValue(instance.Release)
-	model.ImageRelease = types.StringValue(instance.ImageRelease)
-	model.SnapshotCount = types.Int64Value(int64(instance.SnapshotCount))
+	if !fromList {
+		model.ImageRelease = types.StringValue(instance.ImageRelease)
+		model.SnapshotCount = types.Int64Value(int64(instance.SnapshotCount))
+	}
 	model.LastUpdated = types.StringValue(instance.LastUpdated.UTC().Format(time.RFC3339))
 
 	if len(instance.IPv4) > 0 {

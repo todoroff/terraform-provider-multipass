@@ -257,6 +257,55 @@ func TestEmptyInstanceNameRejectedBeforeLaunch(t *testing.T) {
 	}
 }
 
+func TestListFallbackRetainsInfoOnlyMetadata(t *testing.T) {
+	ctx := context.Background()
+	f := newResizeFixture()
+	f.power = "Stopped"
+	getInfo := f.client.getInstance
+	f.client.getInstance = func(context.Context, string) (*models.Instance, error) {
+		return nil, errors.New("info unavailable")
+	}
+	r := &instanceResource{client: f.client, commandTimeout: time.Second}
+	s := resourceSchema(r)
+	values := resizeValues()
+	values["image_release"], values["snapshot_count"] = "24.04", 3
+	state := tfsdk.State{Schema: s, Raw: resourceValue(s, values)}
+	read := resource.ReadResponse{State: state}
+	r.Read(ctx, resource.ReadRequest{State: state}, &read)
+	if read.Diagnostics.HasError() {
+		t.Fatal(read.Diagnostics)
+	}
+	check := func(state tfsdk.State, release string, snapshots int64) {
+		t.Helper()
+		var got instanceResourceModel
+		if d := state.Get(ctx, &got); d.HasError() {
+			t.Fatal(d)
+		}
+		if got.State.ValueString() != "Stopped" || got.ImageRelease.IsUnknown() || got.ImageRelease.ValueString() != release ||
+			got.SnapshotCount.IsUnknown() || got.SnapshotCount.IsNull() || got.SnapshotCount.ValueInt64() != snapshots {
+			t.Fatalf("unexpected metadata: %+v", got)
+		}
+	}
+	check(read.State, "24.04", 3)
+	values["image_release"], values["snapshot_count"] = tftypes.UnknownValue, tftypes.UnknownValue
+	values["auto_recover"] = true
+	update := resource.UpdateResponse{State: read.State}
+	r.Update(ctx, resource.UpdateRequest{State: read.State, Plan: tfsdk.Plan{Schema: s, Raw: resourceValue(s, values)}}, &update)
+	if update.Diagnostics.HasError() {
+		t.Fatal(update.Diagnostics)
+	}
+	check(update.State, "24.04", 3)
+
+	// A full info response can legitimately report zero snapshots.
+	f.client.getInstance = getInfo
+	read = resource.ReadResponse{State: update.State}
+	r.Read(ctx, resource.ReadRequest{State: update.State}, &read)
+	if read.Diagnostics.HasError() {
+		t.Fatal(read.Diagnostics)
+	}
+	check(read.State, "", 0)
+}
+
 func TestLaunchFailureOwnership(t *testing.T) {
 	for _, tc := range []struct {
 		name                  string
