@@ -68,9 +68,10 @@ func (r *snapshotResource) Schema(ctx context.Context, _ resource.SchemaRequest,
 			"name": schema.StringAttribute{
 				Optional:    true,
 				Computed:    true,
-				Description: "Snapshot name. If omitted, Multipass will auto-generate one (e.g., `snapshot1`). Changing forces recreation.",
+				Description: "Multipass generates a name on creation if omitted. Specifying a different name forces recreation.",
 				PlanModifiers: []planmodifier.String{
-					stringplanmodifier.RequiresReplace(),
+					stringplanmodifier.UseNonNullStateForUnknown(),
+					stringplanmodifier.RequiresReplaceIfConfigured(),
 				},
 			},
 			"comment": schema.StringAttribute{
