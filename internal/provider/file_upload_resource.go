@@ -196,7 +196,10 @@ func (r *fileUploadResource) ModifyPlan(ctx context.Context, req resource.Modify
 		// A local edit can be the first change in the plan. The framework
 		// hasn't marked ownership deferred during refresh as unknown yet.
 		if !plan.ContentHash.Equal(state.ContentHash) || !req.Plan.Raw.Equal(req.State.Raw) {
-			if !hasStringValue(state.ResolvedDestination) {
+			// Relative directories, including imports awaiting type discovery,
+			// acquire an absolute path on their next successful upload.
+			mayBeDirectory := state.Directory.IsNull() || state.Directory.ValueBool()
+			if !hasStringValue(state.ResolvedDestination) || (mayBeDirectory && !guestpath.IsAbs(state.ResolvedDestination.ValueString())) {
 				plan.ResolvedDestination = types.StringUnknown()
 			}
 			if state.Directory.IsNull() {
@@ -273,6 +276,8 @@ func (r *fileUploadResource) Read(ctx context.Context, req resource.ReadRequest,
 	if legacyRecursiveUpload(&state) {
 		upgradeLegacyUploadHash(&state)
 		resp.Diagnostics.AddWarning("Legacy upload ownership is unknown", "This upload remains usable without re-import. Until a successful update records its exact destination, destroying it retains the remote files because the old state cannot identify the owned directory safely.")
+	} else if relativeUploadDirectory(&state) {
+		resp.Diagnostics.AddWarning("Relative upload directory is ambiguous", fmt.Sprintf("Older uploads could place %q in a mounted working directory or the guest home. Destroy will retain both locations. Check the guest and choose an absolute destination before updating an existing directory.", state.ResolvedDestination.ValueString()))
 	} else if !strings.EqualFold(instance.State, "Running") {
 		// Multipass exec can start an idle instance, even for a read-only check.
 		if !hasStringValue(state.ResolvedDestination) || state.Directory.IsNull() || state.Directory.IsUnknown() {
@@ -373,7 +378,7 @@ func (r *fileUploadResource) Delete(ctx context.Context, req resource.DeleteRequ
 	}
 
 	instance := state.Instance.ValueString()
-	if legacyRecursiveUpload(&state) {
+	if legacyRecursiveUpload(&state) || relativeUploadDirectory(&state) {
 		resp.Diagnostics.AddWarning("Legacy upload files retained", fmt.Sprintf("Removed the upload from state without deleting remote files at %s:%s. The old state does not identify which directory belongs to this upload; inspect the guest before removing any retained files manually.", instance, state.Destination.ValueString()))
 		return
 	}
@@ -516,6 +521,18 @@ func legacyRecursiveUpload(model *fileUploadResourceModel) bool {
 	return model.Recursive.ValueBool() && !hasStringValue(model.ResolvedDestination)
 }
 
+// Older directory merges used exec's mapped working directory. A relative
+// path alone cannot distinguish that location from the transfer directory.
+func relativeUploadDirectory(model *fileUploadResourceModel) bool {
+	return model.Directory.ValueBool() && hasStringValue(model.ResolvedDestination) &&
+		!guestpath.IsAbs(model.ResolvedDestination.ValueString())
+}
+
+// Preserve the guest's interpretation of symlinks followed by "..".
+func guestChildPath(parent, child string) string {
+	return strings.TrimSuffix(parent, "/") + "/" + child
+}
+
 // Upgrade only an unchanged payload's hash; refresh must not hide pending edits.
 func upgradeLegacyUploadHash(model *fileUploadResourceModel) {
 	if !hasStringValue(model.Source) || !hasStringValue(model.ContentHash) {
@@ -563,13 +580,31 @@ func (r *fileUploadResource) resolveUploadDestination(ctx context.Context, model
 			return err
 		}
 		if kind == "directory" {
-			dest = guestpath.Join(dest, base)
+			dest = guestChildPath(dest, base)
 		}
 		model.ResolvedDestination = types.StringValue(dest)
 	}
 	dest := guestpath.Clean(model.ResolvedDestination.ValueString())
 	if dest == "." || dest == "/" || dest == ".." {
 		return fmt.Errorf("refusing ownership of broad destination %q", dest)
+	}
+	// Record the actual guest root for new or explicitly imported directories.
+	// The guest account and its home directory depend on the image.
+	if relativeUploadDirectory(model) {
+		out, err := r.client.ExecCapture(ctx, model.Instance.ValueString(), []string{"pwd", "-P"})
+		if err != nil {
+			return fmt.Errorf("resolving guest working directory: %w", err)
+		}
+		root := strings.TrimSuffix(strings.TrimSuffix(string(out), "\n"), "\r")
+		if !guestpath.IsAbs(root) || strings.ContainsAny(root, "\x00\r\n") {
+			return fmt.Errorf("invalid guest working directory %q", root)
+		}
+		absolute := guestChildPath(root, model.ResolvedDestination.ValueString())
+		clean := guestpath.Clean(absolute)
+		if clean == "/" || clean == root || strings.HasPrefix(root, clean+"/") {
+			return fmt.Errorf("refusing ownership of broad destination %q", absolute)
+		}
+		model.ResolvedDestination = types.StringValue(absolute)
 	}
 	return nil
 }
@@ -591,6 +626,7 @@ func (r *fileUploadResource) transferUpload(ctx context.Context, model *fileUplo
 		directory = info.IsDir()
 		base = filepath.Base(src)
 	}
+	ambiguous := relativeUploadDirectory(model)
 	if !model.Directory.IsNull() && !model.Directory.IsUnknown() && model.Directory.ValueBool() != directory {
 		diags.AddError("Upload payload type changed", "Replace the upload resource when changing between a file and a directory.")
 		return
@@ -605,6 +641,10 @@ func (r *fileUploadResource) transferUpload(ctx context.Context, model *fileUplo
 	kind, err := r.remotePathKind(ctx, instance, dest)
 	if err != nil {
 		diags.AddError("Failed to inspect owned path", err.Error())
+		return
+	}
+	if ambiguous && kind != "missing" {
+		diags.AddError("Relative upload directory is ambiguous", fmt.Sprintf("The old state cannot confirm ownership of %q. Check the mounted working directory and guest home, then choose an absolute destination or move the conflicting path before retrying.", dest))
 		return
 	}
 	if (directory && kind == "file") || (!directory && kind == "directory") {

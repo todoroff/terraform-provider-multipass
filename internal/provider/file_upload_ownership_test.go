@@ -34,6 +34,9 @@ func (c *uploadOwnershipClient) GetInstance(_ context.Context, name string) (*mo
 
 func (c *uploadOwnershipClient) ExecCapture(_ context.Context, _ string, args []string) ([]byte, error) {
 	c.calls = append(c.calls, args)
+	if reflect.DeepEqual(args, []string{"pwd", "-P"}) {
+		return []byte("/srv/guest user\n"), nil
+	}
 	if args[0] == "mktemp" {
 		c.paths["/tmp/multipass-upload.fixture"] = "directory"
 		return []byte("/tmp/multipass-upload.fixture\n"), nil
@@ -362,6 +365,34 @@ func TestUploadRestoresOriginalChildAfterSourceRename(t *testing.T) {
 				t.Fatalf("wrong path deleted: %v %v", paths, del.Diagnostics)
 			}
 		})
+	}
+}
+
+func TestUploadRelativeDirectoryImportPreservesGuestPath(t *testing.T) {
+	ctx := context.Background()
+	// If link is a symlink, removing "link/.." can select a different tree.
+	const relative = "link/../bundle"
+	const owned = "/srv/guest user/" + relative
+	client := &uploadOwnershipClient{paths: map[string]string{
+		relative: "directory", owned: "directory", "/srv/guest user/bundle": "directory",
+	}}
+	r := &fileUploadResource{client: client}
+	s := resourceSchema(r)
+	imp := resource.ImportStateResponse{State: tfsdk.State{Schema: s, Raw: resourceValue(s, nil)}}
+	r.ImportState(ctx, resource.ImportStateRequest{ID: "vm:" + relative}, &imp)
+	if imp.Diagnostics.HasError() {
+		t.Fatal(imp.Diagnostics)
+	}
+	read := resource.ReadResponse{State: imp.State}
+	r.Read(ctx, resource.ReadRequest{State: imp.State}, &read)
+	var model fileUploadResourceModel
+	if len(read.Diagnostics) != 0 || read.State.Get(ctx, &model).HasError() || model.ResolvedDestination.ValueString() != owned {
+		t.Fatalf("wrong import path: %v %v", model.ResolvedDestination, read.Diagnostics)
+	}
+	del := resource.DeleteResponse{State: read.State}
+	r.Delete(ctx, resource.DeleteRequest{State: read.State}, &del)
+	if len(del.Diagnostics) != 0 || client.paths[owned] != "" || client.paths["/srv/guest user/bundle"] != "directory" {
+		t.Fatalf("removed the wrong directory: %v %v", client.paths, del.Diagnostics)
 	}
 }
 

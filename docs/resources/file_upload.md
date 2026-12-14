@@ -59,7 +59,7 @@ Exactly one of `source` or `content` must be provided.
 
 * `id` – Canonical identifier of the form `<instance>:<destination>`.
 * `content_hash` – SHA256 hash of the payload used for drift detection.
-* `resolved_destination` – Exact remote path owned by the resource, including the child filename when uploading into an existing directory. Unset for legacy recursive uploads until a successful update records ownership.
+* `resolved_destination` – Exact remote path owned by the resource, including the child filename when uploading into an existing directory. New directory uploads record an absolute guest path. Older recursive uploads may have an unset or ambiguous relative path, as described below.
 * `directory` – Whether the owned payload is a directory. Unset when legacy ownership is unknown.
 
 ## Behavior & Notes
@@ -96,6 +96,10 @@ Referencing the whole VM also replaces the upload for in-place VM updates. Use a
 
 Refresh checks the guest only when the instance is running. For older file uploads and imports with incomplete ownership information, refresh preserves the existing state and warns if the check must wait. If an update happens first, it resolves the previous upload using the source name in state. This preserves the original guest filename even if you changed the local source or switched to inline content.
 
-Older recursive uploads did not record whether `destination` was an existing parent or the newly created payload root. Refresh preserves these resources and warns that ownership is unknown. Destroy removes their Terraform record and retains the remote files with a warning; it never guesses which directory is safe to delete.
+**Recorded relative directories.** Older versions could merge a directory into a mounted working directory and record only a relative path. The same path under the guest home might contain unrelated files. Refresh warns and destroy retains both locations. If an update finds the guest-home path missing, it writes there and records the absolute path. If that path already exists, the update stops before writing. Inspect both locations, then choose an explicit absolute `destination` or move the conflicting directory aside. Changing `destination` replaces the upload resource.
+
+**Directories without a recorded path.**
+
+Older recursive uploads did not record whether `destination` was an existing parent or the newly created payload root. Refresh preserves these resources and warns that ownership is unknown. Destroy removes their Terraform record and retains the remote files with a warning.
 
 The next successful update follows the previous Multipass transfer behavior and records its exact output path. In particular, an existing directory destination receives a child named after the local source directory. If the first upload originally created the destination itself, an update can therefore create a nested directory, just as with the previous provider. Earlier files outside the newly recorded path are retained. Subsequent updates use the recorded path, and destroy removes only that path. Review the plan and inspect retained files before cleaning them up manually.

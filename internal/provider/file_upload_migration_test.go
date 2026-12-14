@@ -121,6 +121,99 @@ func TestDeferredFileUploadUpdate(t *testing.T) {
 	}
 }
 
+func TestRecordedRelativeDirectoryUpgrade(t *testing.T) {
+	ctx := context.Background()
+	const relative = "shared/bundle"
+	const home = "/srv/guest user/" + relative
+	src := filepath.Join(t.TempDir(), "bundle")
+	if err := os.Mkdir(src, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	// Older exec commands may have merged into the mounted project. The
+	// identically named directory under the guest home is unrelated.
+	client := &uploadOwnershipClient{paths: map[string]string{
+		"/mnt/project/" + relative: "directory", "/mnt/project/" + relative + "/payload": "original",
+		home: "directory", home + "/payload": "unrelated",
+	}}
+	r := &fileUploadResource{client: client, commandTimeout: time.Second}
+	s := resourceSchema(r)
+	values := map[string]any{
+		"instance": "vm", "destination": "shared", "source": src, "recursive": true, "create_parents": true,
+		"id": "vm:shared", "content_hash": hashBytes(nil), "resolved_destination": relative, "directory": true,
+	}
+	state := tfsdk.State{Schema: s, Raw: resourceValue(s, values)}
+	read := resource.ReadResponse{State: state}
+	r.Read(ctx, resource.ReadRequest{State: state}, &read)
+	if read.Diagnostics.HasError() || read.Diagnostics.WarningsCount() == 0 || !read.State.Raw.Equal(state.Raw) || len(client.calls) != 0 {
+		t.Fatalf("ambiguous path was treated as owned: %v %v", client.calls, read.Diagnostics)
+	}
+	del := resource.DeleteResponse{State: state}
+	r.Delete(ctx, resource.DeleteRequest{State: state}, &del)
+	if del.Diagnostics.HasError() || del.Diagnostics.WarningsCount() == 0 || len(client.calls) != 0 {
+		t.Fatalf("destroy guessed a directory: %v %v", client.calls, del.Diagnostics)
+	}
+	for _, k := range []string{"id", "content_hash", "resolved_destination", "directory"} {
+		delete(values, k)
+	}
+	if next := planUploadUpdate(t, state, values); !next.Raw.Equal(state.Raw) {
+		t.Fatalf("upgrade alone scheduled a write: %s", next.Raw)
+	}
+	if err := os.WriteFile(filepath.Join(src, "payload"), []byte("updated"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	plan := planUploadUpdate(t, state, values)
+	var model fileUploadResourceModel
+	if d := plan.Get(ctx, &model); d.HasError() || !model.ResolvedDestination.IsUnknown() {
+		t.Fatalf("expected destination discovery during update: %v %s", d, plan.Raw)
+	}
+	update := resource.UpdateResponse{State: state}
+	r.Update(ctx, resource.UpdateRequest{State: state, Plan: plan}, &update)
+	if !update.Diagnostics.HasError() || !update.State.Raw.Equal(state.Raw) || client.paths[home+"/payload"] != "unrelated" {
+		t.Fatalf("merged into ambiguous directory: %v %v", client.paths, update.Diagnostics)
+	}
+	// A missing target permits a fresh upload without adopting the mounted copy.
+	delete(client.paths, home)
+	delete(client.paths, home+"/payload")
+	update = resource.UpdateResponse{State: state}
+	r.Update(ctx, resource.UpdateRequest{State: state, Plan: plan}, &update)
+	if update.Diagnostics.HasError() || update.State.Get(ctx, &model).HasError() ||
+		model.ResolvedDestination.ValueString() != home || client.paths[home+"/payload"] != "uploaded" {
+		t.Fatalf("failed to record new directory: %v %v", client.paths, update.Diagnostics)
+	}
+	del = resource.DeleteResponse{State: update.State}
+	r.Delete(ctx, resource.DeleteRequest{State: update.State}, &del)
+	if len(del.Diagnostics) != 0 || client.paths[home] != "" || client.paths["/mnt/project/"+relative+"/payload"] != "original" {
+		t.Fatalf("wrong directory removed: %v %v", client.paths, del.Diagnostics)
+	}
+}
+
+func TestNewRelativeUploadRecordsAbsoluteDirectory(t *testing.T) {
+	ctx := context.Background()
+	const owned = "/srv/guest user/shared/bundle"
+	src := filepath.Join(t.TempDir(), "bundle")
+	if err := os.Mkdir(src, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	client := &uploadOwnershipClient{paths: map[string]string{
+		"shared": "directory", "/srv/guest user/shared": "directory", owned: "directory",
+	}}
+	r := &fileUploadResource{client: client, commandTimeout: time.Second}
+	s := resourceSchema(r)
+	inputs := map[string]any{"instance": "vm", "destination": "shared", "source": src, "recursive": true, "create_parents": true}
+	create := resource.CreateResponse{State: tfsdk.State{Schema: s}}
+	r.Create(ctx, resource.CreateRequest{Plan: tfsdk.Plan{Schema: s, Raw: resourceValue(s, inputs)}}, &create)
+	var model fileUploadResourceModel
+	if create.Diagnostics.HasError() || create.State.Get(ctx, &model).HasError() ||
+		model.ResolvedDestination.ValueString() != owned || client.paths[owned+"/payload"] != "uploaded" {
+		t.Fatalf("failed to anchor relative upload: %v %v", client.paths, create.Diagnostics)
+	}
+	read := resource.ReadResponse{State: create.State}
+	r.Read(ctx, resource.ReadRequest{State: create.State}, &read)
+	if len(read.Diagnostics) != 0 || !read.State.Raw.Equal(create.State.Raw) {
+		t.Fatalf("new upload treated as ambiguous: %v", read.Diagnostics)
+	}
+}
+
 func TestLegacyRecursiveUploadUpgrade(t *testing.T) {
 	for _, changed := range []bool{false, true} {
 		t.Run(map[bool]string{false: "unchanged", true: "edited"}[changed], func(t *testing.T) {
