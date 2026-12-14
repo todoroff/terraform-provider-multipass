@@ -186,12 +186,17 @@ func (r *instanceResource) applyMountChanges(requestCtx, ctx context.Context, st
 		replacements[r.mountTarget(mount.InstancePath)] = mount
 	}
 	for _, config := range mountDifference(state.Mounts, desired) {
-		mount := mountConfigToModel(config)
-		target := r.mountTarget(mount.InstancePath)
+		target := r.mountTarget(config.InstancePath.ValueString())
 		// If the old source is gone or the replacement is already in place,
 		// retire the old state entry without touching the guest.
 		if existing, ok := attached[target]; ok && !r.sameMountSourceAndMode(existing, replacements[target]) {
-			if !r.sameMountSourceAndMode(existing, mount) {
+			// Different sources at legacy relative and absolute keys can now
+			// share a target. Either recorded source may be the surviving mount.
+			owned := slices.ContainsFunc(state.Mounts, func(current mountConfigModel) bool {
+				return r.mountTarget(current.InstancePath.ValueString()) == target &&
+					r.sameMountSourceAndMode(existing, mountConfigToModel(current))
+			})
+			if !owned {
 				return fmt.Errorf("refusing to unmount %q on %q: it now belongs to %q", target, name, existing.HostPath)
 			}
 			// A daemon upgrade can leave the original relative key in its mount table.
@@ -199,6 +204,10 @@ func (r *instanceResource) applyMountChanges(requestCtx, ctx context.Context, st
 				return r.reconcileMountFailure(requestCtx, state, nil, fmt.Errorf("unmounting %q on %q: %w", existing.InstancePath, name, err))
 			}
 			delete(attached, target)
+			// Every spelling of the detached target is now missing, including
+			// any retained block that must be mounted again below.
+			r.dropMissingMounts(state, attached)
+			continue
 		}
 		state.Mounts = slices.DeleteFunc(state.Mounts, func(current mountConfigModel) bool {
 			return current.InstancePath.Equal(config.InstancePath)

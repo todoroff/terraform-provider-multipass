@@ -722,6 +722,49 @@ func TestRemovingDuplicateMountBlockKeepsDesiredTarget(t *testing.T) {
 	}
 }
 
+func TestMountUpdateRepairsLegacyTargetsWithDifferentSources(t *testing.T) {
+	const absolute = "/home/ubuntu/project"
+	for _, tc := range []struct {
+		name, live, source string
+		removeBoth, fail   bool
+		wantCalls          []string
+	}{
+		{name: "restore retained source", live: "project", source: "/keep", wantCalls: []string{"unmount vm:project", "mount /keep vm:" + absolute}},
+		{name: "retained source already attached", live: absolute, source: "/keep"},
+		{name: "remove surviving second source", live: absolute, source: "/keep", removeBoth: true, wantCalls: []string{"unmount vm:" + absolute}},
+		{name: "failed restoration", live: "project", source: "/missing-new-host-data", fail: true, wantCalls: []string{"unmount vm:project", "mount /missing-new-host-data vm:" + absolute}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			// These targets were distinct before Multipass 1.17. Only one survived.
+			old := mountConfigModel{HostPath: types.StringValue("/old"), InstancePath: types.StringValue("project")}
+			keep := mountConfigModel{HostPath: types.StringValue(tc.source), InstancePath: types.StringValue(absolute)}
+			state := instanceResourceModel{Name: types.StringValue("vm"), Mounts: []mountConfigModel{old, keep}}
+			desired := []mountConfigModel{keep}
+			if tc.removeBoth {
+				desired = nil
+			}
+			liveSource := "/old"
+			if tc.live == absolute {
+				liveSource = tc.source
+			}
+			c := newMountUpdateClient(map[string]string{tc.live: liveSource})
+			r := &instanceResource{client: c, versions: zoneVersions}
+			err := r.applyMountChanges(ctx, ctx, &state, desired)
+			if (err != nil) != tc.fail || !reflect.DeepEqual(c.calls, tc.wantCalls) {
+				t.Fatalf("calls=%v err=%v", c.calls, err)
+			}
+			if tc.fail || tc.removeBoth {
+				if len(state.Mounts) != 0 || len(c.attached) != 0 {
+					t.Fatalf("detached mount still recorded: %v, %v", state.Mounts, c.attached)
+				}
+			} else if !reflect.DeepEqual(state.Mounts, desired) || !reflect.DeepEqual(c.attached, map[string]string{absolute: tc.source}) {
+				t.Fatalf("wrong retained mount: %v, %v", state.Mounts, c.attached)
+			}
+		})
+	}
+}
+
 func TestMountUpdateRejectsAmbiguousDaemonTargets(t *testing.T) {
 	ctx := context.Background()
 	c := newMountUpdateClient(map[string]string{"project": "/host", "/home/ubuntu/project": "/host"})
