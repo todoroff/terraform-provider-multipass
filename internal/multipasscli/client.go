@@ -246,10 +246,16 @@ func (c *client) LaunchInstance(ctx context.Context, opts models.LaunchOptions) 
 	if _, err := c.runWithStdin(ctx, stdin, args...); err != nil {
 		var cliErr *CLIError
 		if errors.As(err, &cliErr) {
-			detail, ok := strings.CutPrefix(withoutKnownWarnings(cliErr.Stderr), "launch failed: ")
+			diagnostic := withoutKnownWarnings(cliErr.Stderr)
+			detail, ok := strings.CutPrefix(diagnostic, "launch failed: ")
 			detail = strings.TrimPrefix(detail, "The following errors occurred:\n")
 			if ok && (detail == fmt.Sprintf("instance %q already exists", opts.Name) || detail == fmt.Sprintf("instance %q is being prepared", opts.Name)) {
-				return fmt.Errorf("%w: %w", ErrAlreadyExists, err)
+				// A definitive collision takes precedence even if the deadline
+				// elapsed while collecting the command's exit status.
+				return fmt.Errorf("%w: %w", ErrAlreadyExists, cliErr)
+			}
+			if diagnostic == "Timed out waiting for instance launch." {
+				return fmt.Errorf("%w: %w", ErrTimeout, cliErr)
 			}
 		}
 		return err
@@ -668,30 +674,22 @@ func (c *client) runWithStdin(ctx context.Context, stdin []byte, args ...string)
 		return stdout.Bytes(), nil
 	}
 
-	if ctx.Err() == context.DeadlineExceeded {
-		return nil, fmt.Errorf("%w: %s", ErrTimeout, strings.Join(args, " "))
-	}
-
 	stdoutStr := strings.TrimSpace(ansiRegex.ReplaceAllString(stdout.String(), ""))
 	stderrStr := strings.TrimSpace(ansiRegex.ReplaceAllString(strings.ReplaceAll(stderr.String(), "\r\n", "\n"), ""))
 
-	// Guest stderr is arbitrary application output, not a daemon diagnostic.
-	guestCommand := len(args) > 0 && args[0] == "exec"
-	if isNotFoundError(args, stderrStr) {
-		return nil, fmt.Errorf("%w: %s", ErrNotFound, stderrStr)
-	}
-
-	// Detect Multipass CLI's own --timeout errors
-	if !guestCommand && isTimeoutError(stderrStr) {
-		return nil, fmt.Errorf("%w: %s", ErrTimeout, stderrStr)
-	}
-
-	return nil, &CLIError{
+	cliErr := &CLIError{
 		Command: strings.Join(args, " "),
 		Stdout:  stdoutStr,
 		Stderr:  stderrStr,
 		Err:     err,
 	}
+	if ctx.Err() == context.DeadlineExceeded {
+		return nil, fmt.Errorf("%w: %w", ErrTimeout, cliErr)
+	}
+	if isNotFoundError(args, stderrStr) {
+		return nil, fmt.Errorf("%w: %s", ErrNotFound, stderrStr)
+	}
+	return nil, cliErr
 }
 
 func (c *client) invalidateInstances() {

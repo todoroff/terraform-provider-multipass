@@ -158,6 +158,34 @@ func TestLaunchNameCollision(t *testing.T) {
 	}
 }
 
+func TestLaunchTimeoutClassification(t *testing.T) {
+	for _, tc := range []struct {
+		stderr string
+		want   error
+	}{
+		{`launch failed: instance "timeout-test" already exists`, ErrAlreadyExists},
+		{hyperVWarning + `launch failed: instance "timeout-test" is being prepared`, ErrAlreadyExists},
+		{"Timed out waiting for instance launch.", ErrTimeout},
+		{hyperVWarning + "Timed out waiting for instance launch.", ErrTimeout},
+		{"Invalid timeout value", nil},
+		{"launch failed: cannot read timeout-test.yaml", nil},
+	} {
+		t.Run(tc.stderr, func(t *testing.T) {
+			c, _ := recordingClient(t)
+			response, err := json.Marshal(map[string]any{"launch --name timeout-test --timeout 5": map[string]any{"Stderr": tc.stderr, "ExitCode": 1}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("MULTIPASS_TEST_RESPONSES", string(response))
+			err = c.LaunchInstance(context.Background(), models.LaunchOptions{Name: "timeout-test"})
+			var cliErr *CLIError
+			if !errors.As(err, &cliErr) || errors.Is(err, ErrTimeout) != (tc.want == ErrTimeout) || errors.Is(err, ErrAlreadyExists) != (tc.want == ErrAlreadyExists) {
+				t.Fatalf("want %v, got %v", tc.want, err)
+			}
+		})
+	}
+}
+
 func TestConcurrentAliasWritersAcrossClients(t *testing.T) {
 	first, _ := recordingClient(t)
 	second := &client{binaryPath: first.binaryPath, timeout: first.timeout, serverAddress: "other-daemon:50051"}
