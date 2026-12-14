@@ -8,6 +8,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/hashicorp/terraform-plugin-framework/providerserver"
@@ -304,6 +305,55 @@ func TestListFallbackRetainsInfoOnlyMetadata(t *testing.T) {
 		t.Fatal(read.Diagnostics)
 	}
 	check(read.State, "", 0)
+}
+
+func TestLaunchRecoveryExpiryRetainsOnlyObservedInstances(t *testing.T) {
+	for _, status := range []string{"Starting", "Unavailable", "missing"} {
+		t.Run(status, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx := context.Background()
+				start := time.Now()
+				launched := false
+				r := &instanceResource{commandTimeout: time.Second, client: &testClient{
+					launchInstance: func(context.Context, models.LaunchOptions) error {
+						launched = true
+						return multipasscli.ErrTimeout
+					},
+					listInstances: func(context.Context, bool) ([]models.Instance, error) {
+						if !launched || status == "missing" {
+							return nil, nil
+						}
+						return []models.Instance{{Name: "vm", State: status, Zone: "zone2", LastUpdated: time.Now()}}, nil
+					},
+					getInstance: func(context.Context, string) (*models.Instance, error) {
+						t.Fatal("recovery exceeded its deadline with a new info request")
+						return nil, nil
+					},
+				}}
+				s := resourceSchema(r)
+				values := map[string]any{
+					"name": "vm", "primary": true, "wait_for_cloud_init": true, "zone": tftypes.UnknownValue,
+					"networks": []tftypes.Value{}, "mounts": []tftypes.Value{},
+				}
+				resp := resource.CreateResponse{State: tfsdk.State{Schema: s}}
+				r.Create(ctx, resource.CreateRequest{Plan: tfsdk.Plan{Schema: s, Raw: resourceValue(s, values)}}, &resp)
+				if !resp.Diagnostics.HasError() || time.Since(start) != 5*time.Minute {
+					t.Fatalf("recovery time=%s, diagnostics=%v", time.Since(start), resp.Diagnostics)
+				}
+				if status == "missing" {
+					if !resp.State.Raw.IsNull() {
+						t.Fatalf("tracked an unseen VM: %v", resp.State.Raw)
+					}
+					return
+				}
+				var got instanceResourceModel
+				if resp.State.Raw.IsNull() || resp.State.Get(ctx, &got).HasError() || got.ID.ValueString() != "vm" ||
+					got.State.ValueString() != status || got.Zone.ValueString() != "zone2" || got.CPUs.ValueInt64() != 1 {
+					t.Fatalf("lost partially created VM: %+v, diagnostics=%v", got, resp.Diagnostics)
+				}
+			})
+		})
+	}
 }
 
 func TestLaunchFailureOwnership(t *testing.T) {

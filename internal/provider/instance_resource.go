@@ -354,6 +354,7 @@ func (r *instanceResource) Create(ctx context.Context, req resource.CreateReques
 			return
 		}
 	}
+	var unready *models.Instance
 	launchErr := r.client.LaunchInstance(createCtx, opts)
 	if launchErr != nil {
 		if !errors.Is(launchErr, multipasscli.ErrTimeout) {
@@ -372,15 +373,23 @@ func (r *instanceResource) Create(ctx context.Context, req resource.CreateReques
 			recoveryTimeout := 5 * time.Minute
 			recoveryCtx, recoveryCancel := context.WithTimeout(ctx, recoveryTimeout)
 			defer recoveryCancel()
-			if recoverErr := r.waitForInstanceAfterTimeout(recoveryCtx, opts.Name, recoveryTimeout); recoverErr != nil {
-				resp.Diagnostics.AddError("Launch timed out and instance not found", fmt.Sprintf(
-					"The launch command timed out and instance %q was not available after %s of recovery: %v. Check 'multipass list' before retrying. Original error: %s",
-					opts.Name, recoveryTimeout, recoverErr, launchErr))
-				return
+			observed, recoverErr := r.waitForInstanceAfterTimeout(recoveryCtx, opts.Name)
+			if recoverErr != nil {
+				if observed == nil {
+					resp.Diagnostics.AddError("Launch timed out and instance not found", fmt.Sprintf(
+						"Recovery ended without finding instance %q: %v. Check 'multipass list' before retrying. Original error: %s",
+						opts.Name, recoverErr, launchErr))
+					return
+				}
+				unready = observed
+				resp.Diagnostics.AddError("Launch timed out before instance became ready", fmt.Sprintf(
+					"Instance %q was last seen in state %q and is retained for cleanup. Recovery ended: %v. Original error: %s",
+					opts.Name, observed.State, recoverErr, launchErr))
+			} else {
+				// Cloud-init shares the remaining recovery budget and request cancellation.
+				createCtx = recoveryCtx
+				resp.Diagnostics.AddWarning("Launch timed out but instance was created", fmt.Sprintf("The launch command timed out, but instance %q was successfully created by the Multipass daemon.", opts.Name))
 			}
-			// Cloud-init shares the remaining recovery budget and request cancellation.
-			createCtx = recoveryCtx
-			resp.Diagnostics.AddWarning("Launch timed out but instance was created", fmt.Sprintf("The launch command timed out, but instance %q was successfully created by the Multipass daemon.", opts.Name))
 		}
 	}
 
@@ -404,6 +413,10 @@ func (r *instanceResource) Create(ctx context.Context, req resource.CreateReques
 		resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
 	}()
 
+	if unready != nil {
+		resp.Diagnostics.Append(applyInstanceToModel(ctx, unready, &plan, true)...)
+		return
+	}
 	if launchErr != nil && !errors.Is(launchErr, multipasscli.ErrTimeout) {
 		resp.Diagnostics.Append(r.refreshState(ctx, opts.Name, &plan)...)
 		return
@@ -896,20 +909,21 @@ func valueOrDefaultInt(v types.Int64, def int) int {
 // Uses ListInstances (multipass list) which only queries the daemon and does
 // not require SSH — important because multipass info relies on SSH which may
 // be unavailable on a still-booting instance or one with custom cloud-init.
-func (r *instanceResource) waitForInstanceAfterTimeout(ctx context.Context, name string, timeout time.Duration) error {
-	deadline := time.Now().Add(timeout)
-	pollInterval := 5 * time.Second
-
-	for time.Now().Before(deadline) {
+func (r *instanceResource) waitForInstanceAfterTimeout(ctx context.Context, name string) (*models.Instance, error) {
+	var observed *models.Instance
+	for ctx.Err() == nil {
 		instances, err := r.client.ListInstances(ctx, true)
 		if err == nil {
+			// Retain the latest successful listing across transient query errors.
+			observed = nil
 			for _, inst := range instances {
 				if inst.Name == name {
+					observed = &inst
 					state := strings.ToLower(inst.State)
 					if state == "running" || state == "stopped" || state == "suspended" {
-						return nil
+						return observed, nil
 					}
-					// Instance exists but in transitional state, keep polling
+					break
 				}
 			}
 		}
@@ -917,12 +931,11 @@ func (r *instanceResource) waitForInstanceAfterTimeout(ctx context.Context, name
 
 		select {
 		case <-ctx.Done():
-			return ctx.Err()
-		case <-time.After(pollInterval):
+			return observed, ctx.Err()
+		case <-time.After(5 * time.Second):
 		}
 	}
-
-	return fmt.Errorf("instance %q did not become available within %s after launch timeout", name, timeout)
+	return observed, ctx.Err()
 }
 
 // waitForCloudInit runs `cloud-init status --wait` inside the instance,
