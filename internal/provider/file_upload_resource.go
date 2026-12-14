@@ -8,7 +8,6 @@ import (
 	guestpath "path"
 	"path/filepath"
 	"strings"
-
 	"time"
 
 	"github.com/hashicorp/terraform-plugin-framework-timeouts/resource/timeouts"
@@ -310,8 +309,9 @@ func (r *fileUploadResource) Update(ctx context.Context, req resource.UpdateRequ
 		return
 	}
 
-	var plan fileUploadResourceModel
+	var plan, state fileUploadResourceModel
 	resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
+	resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
 	if resp.Diagnostics.HasError() {
 		return
 	}
@@ -330,6 +330,15 @@ func (r *fileUploadResource) Update(ctx context.Context, req resource.UpdateRequ
 		return
 	}
 
+	// A stopped guest can defer ownership discovery until apply. Resolve
+	// the previous payload before using any new source or inline content.
+	if !legacyRecursiveUpload(&state) && (!hasStringValue(state.ResolvedDestination) || state.Directory.IsNull()) {
+		if err := r.resolveLegacyUpload(ctx, &state); err != nil {
+			resp.Diagnostics.AddError("Unknown upload ownership", err.Error())
+			return
+		}
+	}
+	plan.ResolvedDestination, plan.Directory = state.ResolvedDestination, state.Directory
 	resp.Diagnostics.Append(r.transferUpload(ctx, &plan)...)
 	if resp.Diagnostics.HasError() {
 		return
@@ -510,6 +519,23 @@ func upgradeLegacyUploadHash(model *fileUploadResourceModel) {
 }
 
 func (r *fileUploadResource) resolveLegacyUpload(ctx context.Context, model *fileUploadResourceModel) error {
+	base := "stream_output.dat"
+	if !hasStringValue(model.ResolvedDestination) {
+		if hasStringValue(model.Source) {
+			base = filepath.Base(model.Source.ValueString())
+		}
+		model.Directory = types.BoolValue(false)
+	} else if model.Directory.IsNull() || model.Directory.IsUnknown() {
+		kind, err := r.remotePathKind(ctx, model.Instance.ValueString(), model.ResolvedDestination.ValueString())
+		if err != nil {
+			return err
+		}
+		model.Directory = types.BoolValue(kind == "directory")
+	}
+	return r.resolveUploadDestination(ctx, model, base)
+}
+
+func (r *fileUploadResource) resolveUploadDestination(ctx context.Context, model *fileUploadResourceModel, base string) error {
 	if !hasStringValue(model.ResolvedDestination) {
 		dest := model.Destination.ValueString()
 		if dest == "" {
@@ -520,21 +546,9 @@ func (r *fileUploadResource) resolveLegacyUpload(ctx context.Context, model *fil
 			return err
 		}
 		if kind == "directory" {
-			base := "stream_output.dat"
-			if hasStringValue(model.Source) {
-				base = filepath.Base(model.Source.ValueString())
-			}
 			dest = guestpath.Join(dest, base)
 		}
 		model.ResolvedDestination = types.StringValue(dest)
-		model.Directory = types.BoolValue(false)
-	}
-	if model.Directory.IsNull() || model.Directory.IsUnknown() {
-		kind, err := r.remotePathKind(ctx, model.Instance.ValueString(), model.ResolvedDestination.ValueString())
-		if err != nil {
-			return err
-		}
-		model.Directory = types.BoolValue(kind == "directory")
 	}
 	dest := guestpath.Clean(model.ResolvedDestination.ValueString())
 	if dest == "." || dest == "/" || dest == ".." {
@@ -560,40 +574,16 @@ func (r *fileUploadResource) transferUpload(ctx context.Context, model *fileUplo
 		directory = info.IsDir()
 		base = filepath.Base(src)
 	}
-	dest := model.ResolvedDestination.ValueString()
-	if !hasStringValue(model.ResolvedDestination) {
-		if hasStringValue(model.ID) && !legacyRecursiveUpload(model) {
-			if err := r.resolveLegacyUpload(ctx, model); err != nil {
-				diags.AddError("Unknown upload ownership", err.Error())
-				return
-			}
-			dest = model.ResolvedDestination.ValueString()
-		} else {
-			dest = model.Destination.ValueString()
-			if dest == "" {
-				diags.AddError("Invalid destination", "Destination must be non-empty")
-				return
-			}
-			kind, err := r.remotePathKind(ctx, model.Instance.ValueString(), dest)
-			if err != nil {
-				diags.AddError("Failed to resolve upload destination", err.Error())
-				return
-			}
-			if kind == "directory" {
-				dest = guestpath.Join(dest, base)
-			}
-		}
-	}
 	if !model.Directory.IsNull() && !model.Directory.IsUnknown() && model.Directory.ValueBool() != directory {
 		diags.AddError("Upload payload type changed", "Replace the upload resource when changing between a file and a directory.")
 		return
 	}
-	model.ResolvedDestination = types.StringValue(dest)
 	model.Directory = types.BoolValue(directory)
-	if err := r.resolveLegacyUpload(ctx, model); err != nil {
+	if err := r.resolveUploadDestination(ctx, model, base); err != nil {
 		diags.AddError("Invalid upload ownership", err.Error())
 		return
 	}
+	dest := model.ResolvedDestination.ValueString()
 	instance := model.Instance.ValueString()
 	kind, err := r.remotePathKind(ctx, instance, dest)
 	if err != nil {

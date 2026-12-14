@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"testing"
+	"time"
 
 	"github.com/hashicorp/terraform-plugin-framework/providerserver"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
@@ -13,7 +14,112 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/types"
 	"github.com/hashicorp/terraform-plugin-go/tfprotov6"
 	"github.com/hashicorp/terraform-plugin-go/tftypes"
+	"github.com/todoroff/terraform-provider-multipass/internal/models"
 )
+
+// Exercise the framework's computed-value planning before applying an upload.
+// In particular, a local edit doesn't change Terraform's proposed state.
+func planUploadUpdate(t *testing.T, state tfsdk.State, inputs map[string]any) tfsdk.Plan {
+	t.Helper()
+	s := resourceSchema(NewFileUploadResource())
+	config := resourceValue(s, inputs)
+	var prior, next map[string]tftypes.Value
+	if err := state.Raw.As(&prior); err != nil {
+		t.Fatal(err)
+	}
+	if err := config.As(&next); err != nil {
+		t.Fatal(err)
+	}
+	for _, k := range []string{"id", "content_hash", "resolved_destination", "directory"} {
+		next[k] = prior[k]
+	}
+	server := providerserver.NewProtocol6(New("test")())()
+	resp, err := server.PlanResourceChange(context.Background(), &tfprotov6.PlanResourceChangeRequest{
+		TypeName: "multipass_file_upload", PriorState: dynamicValue(t, state.Raw),
+		ProposedNewState: dynamicValue(t, tftypes.NewValue(config.Type(), next)), Config: dynamicValue(t, config),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(resp.Diagnostics) != 0 || len(resp.RequiresReplace) != 0 {
+		t.Fatalf("unexpected diagnostics or replacement: %v %v", resp.Diagnostics, resp.RequiresReplace)
+	}
+	planned, err := resp.PlannedState.Unmarshal(config.Type())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return tfsdk.Plan{Schema: s, Raw: planned}
+}
+
+type stoppedUploadClient struct{ *uploadOwnershipClient }
+
+func (c *stoppedUploadClient) GetInstance(context.Context, string) (*models.Instance, error) {
+	return &models.Instance{Name: "vm", State: "Stopped"}, nil
+}
+
+func TestDeferredFileUploadUpdate(t *testing.T) {
+	for _, change := range []string{"renamed source", "inline content"} {
+		t.Run(change, func(t *testing.T) {
+			ctx := context.Background()
+			client := &uploadOwnershipClient{paths: map[string]string{
+				"/shared": "directory", "/shared/old.conf": "old",
+				"/shared/new.conf": "unrelated", "/shared/stream_output.dat": "unrelated",
+			}}
+			r := &fileUploadResource{client: &stoppedUploadClient{client}, commandTimeout: time.Second}
+			s := resourceSchema(r)
+			src := filepath.Join(t.TempDir(), "old.conf")
+			values := map[string]any{
+				"instance": "vm", "destination": "/shared", "source": src, "recursive": false, "create_parents": true,
+				"id": "vm:/shared", "content_hash": hashBytes([]byte("old")),
+			}
+			state := tfsdk.State{Schema: s, Raw: resourceValue(s, values)}
+			read := resource.ReadResponse{State: state}
+			r.Read(ctx, resource.ReadRequest{State: state}, &read)
+			if read.Diagnostics.HasError() || len(client.calls) != 0 || !read.State.Raw.Equal(state.Raw) {
+				t.Fatalf("unexpected guest check: %v %v", client.calls, read.Diagnostics)
+			}
+			delete(values, "id")
+			delete(values, "content_hash")
+			if change == "inline content" {
+				delete(values, "source")
+				values["content"] = "new"
+			} else {
+				if change == "renamed source" {
+					src = filepath.Join(filepath.Dir(src), "new.conf")
+					values["source"] = src
+				}
+				if err := os.WriteFile(src, []byte("new"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			r.client = client
+			plan := planUploadUpdate(t, read.State, values)
+			var model fileUploadResourceModel
+			if d := plan.Get(ctx, &model); d.HasError() {
+				t.Fatal(d)
+			}
+			if !model.ResolvedDestination.IsUnknown() || !model.Directory.IsUnknown() {
+				t.Fatalf("deferred ownership must be unknown during update: %s", plan.Raw)
+			}
+			update := resource.UpdateResponse{State: read.State}
+			r.Update(ctx, resource.UpdateRequest{State: read.State, Plan: plan}, &update)
+			if update.Diagnostics.HasError() {
+				t.Fatal(update.Diagnostics)
+			}
+			if d := update.State.Get(ctx, &model); d.HasError() {
+				t.Fatal(d)
+			}
+			if model.ResolvedDestination.ValueString() != "/shared/old.conf" || !model.Directory.Equal(types.BoolValue(false)) ||
+				client.paths["/shared/old.conf"] != "new" || client.paths["/shared/new.conf"] != "unrelated" ||
+				client.paths["/shared/stream_output.dat"] != "unrelated" {
+				t.Fatalf("update changed ownership: %v %s", client.paths, update.State.Raw)
+			}
+			if next := planUploadUpdate(t, update.State, values); !next.Raw.Equal(update.State.Raw) {
+				t.Fatalf("unexpected second update: %s", next.Raw)
+			}
+		})
+	}
+}
 
 func TestLegacyRecursiveUploadUpgrade(t *testing.T) {
 	for _, changed := range []bool{false, true} {
@@ -61,21 +167,8 @@ func TestLegacyRecursiveUploadUpgrade(t *testing.T) {
 			}
 			delete(values, "id")
 			delete(values, "content_hash")
-			server := providerserver.NewProtocol6(New("test")())()
-			plan, err := server.PlanResourceChange(ctx, &tfprotov6.PlanResourceChangeRequest{TypeName: "multipass_file_upload", PriorState: dynamicValue(t, read.State.Raw), ProposedNewState: dynamicValue(t, read.State.Raw), Config: dynamicValue(t, resourceValue(s, values))})
-			if err != nil {
-				t.Fatal(err)
-			}
-			for _, d := range plan.Diagnostics {
-				if d.Severity == tfprotov6.DiagnosticSeverityError {
-					t.Fatal(d)
-				}
-			}
-			planned, err := plan.PlannedState.Unmarshal(read.State.Raw.Type())
-			if err != nil {
-				t.Fatal(err)
-			}
-			if planned.Equal(read.State.Raw) == changed || len(plan.RequiresReplace) != 0 {
+			planned := planUploadUpdate(t, read.State, values).Raw
+			if planned.Equal(read.State.Raw) == changed {
 				t.Fatalf("unexpected migration plan: %s", planned)
 			}
 			if changed {
@@ -125,7 +218,6 @@ func TestLegacyRecursiveUpdateRecordsOnlyNewTransfer(t *testing.T) {
 func TestLegacyRecursivePlansChangedInputs(t *testing.T) {
 	for _, field := range []string{"source", "create_parents"} {
 		t.Run(field, func(t *testing.T) {
-			ctx := context.Background()
 			s := resourceSchema(NewFileUploadResource())
 			values := map[string]any{"id": "vm:/shared", "instance": "vm", "destination": "/shared", "source": t.TempDir(), "recursive": true, "create_parents": true, "content_hash": hashBytes(nil)}
 			prior := resourceValue(s, values)
@@ -134,23 +226,9 @@ func TestLegacyRecursivePlansChangedInputs(t *testing.T) {
 			} else {
 				values[field] = false
 			}
-			next := resourceValue(s, values)
 			delete(values, "id")
 			delete(values, "content_hash")
-			server := providerserver.NewProtocol6(New("test")())()
-			resp, err := server.PlanResourceChange(ctx, &tfprotov6.PlanResourceChangeRequest{TypeName: "multipass_file_upload", PriorState: dynamicValue(t, prior), ProposedNewState: dynamicValue(t, next), Config: dynamicValue(t, resourceValue(s, values))})
-			if err != nil {
-				t.Fatal(err)
-			}
-			for _, d := range resp.Diagnostics {
-				if d.Severity == tfprotov6.DiagnosticSeverityError {
-					t.Fatal(d)
-				}
-			}
-			planned, err := resp.PlannedState.Unmarshal(next.Type())
-			if err != nil {
-				t.Fatal(err)
-			}
+			planned := planUploadUpdate(t, tfsdk.State{Schema: s, Raw: prior}, values).Raw
 			var attrs map[string]tftypes.Value
 			if err := planned.As(&attrs); err != nil {
 				t.Fatal(err)

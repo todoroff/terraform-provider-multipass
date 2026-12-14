@@ -94,7 +94,7 @@ Referencing the whole VM also replaces the upload for in-place VM updates. Use a
 
 ### Upgrading existing upload state
 
-Existing configurations and state continue to work without re-import or changing `destination`. Refresh checks the guest only when the instance is running. For older file uploads and imports with incomplete ownership information, refresh preserves the existing state and warns if the check must wait. Start the instance and refresh again to resolve the owned path and type.
+Refresh checks the guest only when the instance is running. For older file uploads and imports with incomplete ownership information, refresh preserves the existing state and warns if the check must wait. If an update happens first, it resolves the previous upload using the source name in state. This preserves the original guest filename even if you changed the local source or switched to inline content.
 
 Older recursive uploads did not record whether `destination` was an existing parent or the newly created payload root. Refresh preserves these resources and warns that ownership is unknown. Destroy removes their Terraform record and retains the remote files with a warning; it never guesses which directory is safe to delete.
 
