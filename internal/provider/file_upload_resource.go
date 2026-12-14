@@ -591,6 +591,11 @@ func upgradeLegacyUploadHash(model *fileUploadResourceModel) {
 }
 
 func (r *fileUploadResource) resolveLegacyUpload(ctx context.Context, model *fileUploadResourceModel) error {
+	// Before 2.2, imports stored the exact path only in destination. No
+	// transfer took place, so there is no child filename to append.
+	if importedUpload(model) && !hasStringValue(model.ResolvedDestination) {
+		model.ResolvedDestination = model.Destination
+	}
 	base := "stream_output.dat"
 	if !hasStringValue(model.ResolvedDestination) {
 		if hasStringValue(model.Source) {

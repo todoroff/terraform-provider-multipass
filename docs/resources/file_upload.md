@@ -98,6 +98,8 @@ Referencing the whole VM also replaces the upload for in-place VM updates. Use a
 
 Refresh checks the guest only when the instance is running. For older file uploads and imports with incomplete ownership information, refresh preserves the existing state and warns if the check must wait. If an update happens first, it resolves the previous upload using the source name in state. This preserves the original guest filename even if you changed the local source or switched to inline content.
 
+An absolute path imported before version 2.2 identifies the exact file or directory. For example, an import of `vm:/srv/app` keeps `/srv/app` as its root when the first update merges a local directory into it.
+
 **Relative imports and recorded relative directories.** Older versions could inspect an import or merge a directory in a mounted working directory and record only a relative path. An import that has never transferred a payload could therefore refer to a different file than the one under the guest home. Ordinary file transfers already used the guest home and keep their recorded paths.
 
 For ambiguous paths, refresh warns and destroy retains both locations. If an update finds the guest-home path missing, it writes there and records the absolute path. If that path already exists, the update stops before writing. Inspect both locations, then choose an explicit absolute `destination` or move the conflicting file or directory aside. Changing `destination` replaces the upload resource.

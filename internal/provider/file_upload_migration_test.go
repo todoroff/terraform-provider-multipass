@@ -187,6 +187,51 @@ func TestRecordedRelativeDirectoryUpgrade(t *testing.T) {
 	}
 }
 
+func TestLegacyAbsoluteDirectoryImport(t *testing.T) {
+	for _, mode := range []string{"running", "deferred"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx := context.Background()
+			client := &uploadOwnershipClient{paths: map[string]string{
+				"/srv/app": "directory", "/srv/app/keep": "original",
+			}}
+			r := &fileUploadResource{client: client, commandTimeout: time.Second}
+			s := resourceSchema(r)
+			// A 2.1 import recorded the exact guest path only in destination.
+			state := tfsdk.State{Schema: s, Raw: resourceValue(s, map[string]any{
+				"id": "vm:/srv/app", "instance": "vm", "destination": "/srv/app",
+			})}
+			if mode == "deferred" {
+				r.client = &stoppedUploadClient{client}
+			}
+			read := resource.ReadResponse{State: state}
+			r.Read(ctx, resource.ReadRequest{State: state}, &read)
+			var model fileUploadResourceModel
+			if read.Diagnostics.HasError() || read.State.Raw.IsNull() || read.State.Get(ctx, &model).HasError() {
+				t.Fatalf("refresh lost the imported directory: %s %v", read.State.Raw, read.Diagnostics)
+			}
+			if mode == "running" {
+				if model.ResolvedDestination.ValueString() != "/srv/app" || !model.Directory.ValueBool() {
+					t.Fatalf("wrong import ownership: %s", read.State.Raw)
+				}
+			} else if !read.State.Raw.Equal(state.Raw) || len(client.calls) != 0 {
+				t.Fatalf("deferred refresh inspected the guest: %v", client.calls)
+			}
+
+			r.client = client
+			plan := planUploadUpdate(t, read.State, map[string]any{
+				"instance": "vm", "destination": "/srv/app", "source": t.TempDir(), "recursive": true,
+			})
+			update := resource.UpdateResponse{State: read.State}
+			r.Update(ctx, resource.UpdateRequest{State: read.State, Plan: plan}, &update)
+			if update.Diagnostics.HasError() || update.State.Get(ctx, &model).HasError() ||
+				model.ResolvedDestination.ValueString() != "/srv/app" || !model.Directory.ValueBool() ||
+				client.paths["/srv/app/payload"] != "uploaded" || client.paths["/srv/app/keep"] != "original" {
+				t.Fatalf("update did not merge into the imported directory: %v %v", client.paths, update.Diagnostics)
+			}
+		})
+	}
+}
+
 func TestLegacyRelativeFileImport(t *testing.T) {
 	const home = "/srv/guest user/config"
 	const mounted = "/mnt/project/config"
