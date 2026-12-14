@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 
 	"github.com/todoroff/terraform-provider-multipass/internal/models"
@@ -15,6 +16,15 @@ import (
 func (r *instanceResource) recoverLaunchMounts(ctx context.Context, state *instanceResourceModel) error {
 	requested := state.Mounts
 	state.Mounts = []mountConfigModel{}
+	return r.applyMountChanges(ctx, state, nil, requested)
+}
+
+// A timed-out CLI command may already have taken effect. Check the live
+// targets before retrying and record each confirmed change in partial state.
+func (r *instanceResource) applyMountChanges(ctx context.Context, state *instanceResourceModel, remove, add []mountConfigModel) error {
+	if len(remove) == 0 && len(add) == 0 {
+		return nil
+	}
 	name := state.Name.ValueString()
 	instance, err := r.client.GetInstance(ctx, name)
 	if err != nil {
@@ -24,11 +34,35 @@ func (r *instanceResource) recoverLaunchMounts(ctx context.Context, state *insta
 	for _, mount := range instance.Mounts {
 		attached[r.mountTarget(mount.InstancePath)] = mount
 	}
-	for _, config := range requested {
+	replacements := make(map[string]models.Mount, len(add))
+	for _, config := range add {
+		mount := mountConfigToModel(config)
+		replacements[r.mountTarget(mount.InstancePath)] = mount
+	}
+	for _, config := range remove {
+		mount := mountConfigToModel(config)
+		target := r.mountTarget(mount.InstancePath)
+		// If the old source is gone or the replacement is already in place,
+		// retire the old state entry without touching the guest.
+		if existing, ok := attached[target]; ok && !sameMountSourceAndMode(existing, replacements[target]) {
+			if !sameMountSourceAndMode(existing, mount) {
+				return fmt.Errorf("refusing to unmount %q on %q: it now belongs to %q", target, name, existing.HostPath)
+			}
+			mount.InstancePath = target
+			if err := r.client.Unmount(ctx, name, mount); err != nil {
+				return fmt.Errorf("unmounting %q on %q: %w", target, name, err)
+			}
+			delete(attached, target)
+		}
+		state.Mounts = slices.DeleteFunc(state.Mounts, func(current mountConfigModel) bool {
+			return current.InstancePath.Equal(config.InstancePath)
+		})
+	}
+	for _, config := range add {
 		mount := mountConfigToModel(config)
 		target := r.mountTarget(mount.InstancePath)
 		if existing, ok := attached[target]; ok {
-			if !sameMountSource(existing.HostPath, mount.HostPath) || existing.ReadOnly != mount.ReadOnly {
+			if !sameMountSourceAndMode(existing, mount) {
 				return fmt.Errorf("mount target %q on %q is already in use by %q", target, name, existing.HostPath)
 			}
 		} else {
@@ -42,11 +76,11 @@ func (r *instanceResource) recoverLaunchMounts(ctx context.Context, state *insta
 	return nil
 }
 
-func sameMountSource(reported, configured string) bool {
-	if reported == "" || configured == "" {
+func sameMountSourceAndMode(reported, configured models.Mount) bool {
+	if reported.HostPath == "" || configured.HostPath == "" || reported.ReadOnly != configured.ReadOnly {
 		return false
 	}
-	a, errA := filepath.Abs(reported)
-	b, errB := filepath.Abs(configured)
+	a, errA := filepath.Abs(reported.HostPath)
+	b, errB := filepath.Abs(configured.HostPath)
 	return errA == nil && errB == nil && (a == b || runtime.GOOS == "windows" && strings.EqualFold(a, b))
 }

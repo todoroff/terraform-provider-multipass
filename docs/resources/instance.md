@@ -135,7 +135,7 @@ Disk allocation growth does not guarantee the guest partition and filesystem hav
 
 ### Mounts and cloud-init
 
-Updates remove only the configured mount targets that changed or were removed. Other mounts, including the primary instance's automatic home mount, stay in place. The provider refuses to unmount a path containing a colon because the CLI can interpret it as a request to unmount every directory on the VM.
+Updates inspect the current mounts before changing targets. A retry skips removals that already succeeded and reuses matching mounts. If a changed target belongs to another source, the update stops and leaves that mount intact. Other mounts, including the primary instance's automatic home mount, stay in place. The provider refuses to unmount a path containing a colon because the CLI can interpret it as a request to unmount every directory on the VM.
 
 After a launch timeout, the provider checks the recovered VM for configured mounts and attaches missing ones. If the mount list cannot be read or a target is already occupied by another source, creation reports an error and retains the VM for cleanup.
 

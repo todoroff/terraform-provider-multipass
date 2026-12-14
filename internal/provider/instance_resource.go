@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"os/exec"
 	guestpath "path"
-	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -666,25 +665,11 @@ func (r *instanceResource) Update(ctx context.Context, req resource.UpdateReques
 		state.Primary = plan.Primary
 	}
 
-	// Scope removals to previously managed targets. Record each success so
-	// retries after a partial update can restore just the missing mounts.
-	for _, m := range mountDifference(state.Mounts, plan.Mounts) {
-		mount := mountConfigToModel(m)
-		mount.InstancePath = r.mountTarget(mount.InstancePath)
-		if err := r.client.Unmount(ctx, plan.Name.ValueString(), mount); err != nil {
-			resp.Diagnostics.AddError("Failed to unmount directory", err.Error())
-			return
-		}
-		state.Mounts = slices.DeleteFunc(state.Mounts, func(current mountConfigModel) bool {
-			return current.InstancePath.Equal(m.InstancePath)
-		})
-	}
-	for _, m := range mountDifference(plan.Mounts, state.Mounts) {
-		if err := r.client.Mount(ctx, plan.Name.ValueString(), mountConfigToModel(m)); err != nil {
-			resp.Diagnostics.AddError("Failed to mount directory", err.Error())
-			return
-		}
-		state.Mounts = append(state.Mounts, m)
+	remove := mountDifference(state.Mounts, plan.Mounts)
+	add := mountDifference(plan.Mounts, state.Mounts)
+	if err := r.applyMountChanges(ctx, &state, remove, add); err != nil {
+		resp.Diagnostics.AddError("Failed to update mounts", err.Error())
+		return
 	}
 
 	// A list-only refresh cannot resolve these computed plan values.

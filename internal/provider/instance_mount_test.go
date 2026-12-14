@@ -16,12 +16,33 @@ import (
 )
 
 type auditMountClient struct {
-	multipasscli.Client
-	calls []string
+	*testClient
+	calls     []string
+	attached  map[string]string
+	failAfter string
+}
+
+func newMountUpdateClient(attached map[string]string) *auditMountClient {
+	client := newResizeFixture().client
+	client.getInstance = func(_ context.Context, name string) (*models.Instance, error) {
+		vm := &models.Instance{Name: name, State: "Running"}
+		for target, source := range attached {
+			vm.Mounts = append(vm.Mounts, models.Mount{HostPath: source, InstancePath: target})
+		}
+		return vm, nil
+	}
+	return &auditMountClient{testClient: client, attached: attached}
 }
 
 func (c *auditMountClient) Unmount(_ context.Context, instance string, mount models.Mount) error {
 	c.calls = append(c.calls, "unmount "+instance+":"+mount.InstancePath)
+	if _, ok := c.attached[mount.InstancePath]; !ok {
+		return errors.New("path is not mounted")
+	}
+	delete(c.attached, mount.InstancePath)
+	if c.failAfter == "unmount" {
+		return multipasscli.ErrTimeout
+	}
 	return nil
 }
 
@@ -29,6 +50,15 @@ func (c *auditMountClient) Mount(_ context.Context, instance string, mount model
 	c.calls = append(c.calls, "mount "+mount.HostPath+" "+instance+":"+mount.InstancePath)
 	if mount.HostPath == "/missing-new-host-data" {
 		return errors.New("new host path unavailable")
+	}
+	if c.attached != nil {
+		if _, ok := c.attached[mount.InstancePath]; ok {
+			return errors.New("path is already mounted")
+		}
+		c.attached[mount.InstancePath] = mount.HostPath
+	}
+	if c.failAfter == "mount" {
+		return multipasscli.ErrTimeout
 	}
 	return nil
 }
@@ -63,7 +93,7 @@ func TestRecoveredLaunchReconcilesMounts(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			launched := false
-			c := &auditMountClient{Client: &testClient{
+			c := &auditMountClient{testClient: &testClient{
 				launchInstance: func(context.Context, models.LaunchOptions) error {
 					launched = true
 					return multipasscli.ErrTimeout
@@ -106,7 +136,7 @@ func TestRecoveredLaunchReconcilesMounts(t *testing.T) {
 
 func TestMountUpdateOnlyTouchesChangedTargets(t *testing.T) {
 	ctx := context.Background()
-	c := &auditMountClient{Client: newResizeFixture().client}
+	c := newMountUpdateClient(map[string]string{"/old-target": "/old", "/keep": "/keep"})
 	r := &instanceResource{client: c, commandTimeout: time.Second}
 	s := resourceSchema(r)
 	typ := s.Type().TerraformType(ctx).(tftypes.Object).AttributeTypes["mounts"].(tftypes.List).ElementType
@@ -129,7 +159,7 @@ func TestRelativeUnmountUsesDaemonTarget(t *testing.T) {
 	} {
 		t.Run(tc.daemon, func(t *testing.T) {
 			ctx := context.Background()
-			c := &auditMountClient{Client: newResizeFixture().client}
+			c := newMountUpdateClient(map[string]string{tc.target: "/host"})
 			r := &instanceResource{client: c, commandTimeout: time.Second, versions: models.VersionInfo{Client: "1.17.0", Daemon: tc.daemon}}
 			s := resourceSchema(r)
 			typ := s.Type().TerraformType(ctx).(tftypes.Object).AttributeTypes["mounts"].(tftypes.List).ElementType
@@ -147,8 +177,7 @@ func TestRelativeUnmountUsesDaemonTarget(t *testing.T) {
 
 func TestFailedMountUpdateCanBeReverted(t *testing.T) {
 	ctx := context.Background()
-	f := newResizeFixture()
-	c := &auditMountClient{Client: f.client}
+	c := newMountUpdateClient(map[string]string{"/data": "/old-host-data", "/keep": "/keep"})
 	r := &instanceResource{client: c, commandTimeout: time.Second}
 	s := resourceSchema(r)
 	typ := s.Type().TerraformType(ctx).(tftypes.Object).AttributeTypes["mounts"].(tftypes.List).ElementType
@@ -179,4 +208,69 @@ func TestFailedMountUpdateCanBeReverted(t *testing.T) {
 		t.Fatal(c.calls)
 	}
 	t.Logf("reverting to original config restores the mount; all calls=%v", c.calls)
+}
+
+func TestMountUpdateRetriesAfterLostReply(t *testing.T) {
+	for _, step := range []string{"unmount", "mount"} {
+		t.Run(step, func(t *testing.T) {
+			ctx := context.Background()
+			c := newMountUpdateClient(map[string]string{"/data": "/old", "/manual": "/other"})
+			c.failAfter = step
+			r := &instanceResource{client: c, commandTimeout: time.Second}
+			s := resourceSchema(r)
+			typ := s.Type().TerraformType(ctx).(tftypes.Object).AttributeTypes["mounts"].(tftypes.List).ElementType
+			values := resizeValues()
+			values["mounts"] = []tftypes.Value{mountValue(typ, "/old", "/data")}
+			state := tfsdk.State{Schema: s, Raw: resourceValue(s, values)}
+			values["mounts"] = []tftypes.Value{mountValue(typ, "/new", "/data")}
+			plan := tfsdk.Plan{Schema: s, Raw: resourceValue(s, values)}
+			first := resource.UpdateResponse{State: state}
+			r.Update(ctx, resource.UpdateRequest{State: state, Plan: plan}, &first)
+			if !first.Diagnostics.HasError() {
+				t.Fatal("expected timeout")
+			}
+			c.failAfter = ""
+			read := resource.ReadResponse{State: first.State}
+			r.Read(ctx, resource.ReadRequest{State: first.State}, &read)
+			if read.Diagnostics.HasError() {
+				t.Fatal(read.Diagnostics)
+			}
+			retry := resource.UpdateResponse{State: read.State}
+			r.Update(ctx, resource.UpdateRequest{State: read.State, Plan: plan}, &retry)
+			var got instanceResourceModel
+			if retry.Diagnostics.HasError() || retry.State.Get(ctx, &got).HasError() ||
+				len(got.Mounts) != 1 || got.Mounts[0].HostPath.ValueString() != "/new" ||
+				!reflect.DeepEqual(c.attached, map[string]string{"/data": "/new", "/manual": "/other"}) ||
+				!reflect.DeepEqual(c.calls, []string{"unmount vm:/data", "mount /new vm:/data"}) {
+				t.Fatalf("calls=%v attached=%v state=%v diagnostics=%v", c.calls, c.attached, got.Mounts, retry.Diagnostics)
+			}
+		})
+	}
+}
+
+func TestMountUpdateProtectsConflictingSource(t *testing.T) {
+	ctx := context.Background()
+	c := newMountUpdateClient(map[string]string{"/home/ubuntu/data": "/manual"})
+	r := &instanceResource{client: c, versions: zoneVersions, commandTimeout: time.Second}
+	s := resourceSchema(r)
+	typ := s.Type().TerraformType(ctx).(tftypes.Object).AttributeTypes["mounts"].(tftypes.List).ElementType
+	values := resizeValues()
+	values["mounts"] = []tftypes.Value{mountValue(typ, "/old", "data")}
+	state := tfsdk.State{Schema: s, Raw: resourceValue(s, values)}
+	resp := resource.UpdateResponse{State: state}
+	r.Update(ctx, resource.UpdateRequest{State: state, Plan: tfsdk.Plan{Schema: s, Raw: resourceValue(s, resizeValues())}}, &resp)
+	if !resp.Diagnostics.HasError() || len(c.calls) != 0 || !resp.State.Raw.Equal(state.Raw) {
+		t.Fatalf("calls=%v diagnostics=%v", c.calls, resp.Diagnostics)
+	}
+
+	// If both steps of the replacement completed before the state was
+	// saved, a retry may see the desired source in place of the old one.
+	values["mounts"] = []tftypes.Value{mountValue(typ, "/manual", "data")}
+	retry := resource.UpdateResponse{State: state}
+	r.Update(ctx, resource.UpdateRequest{State: state, Plan: tfsdk.Plan{Schema: s, Raw: resourceValue(s, values)}}, &retry)
+	var got instanceResourceModel
+	if retry.Diagnostics.HasError() || len(c.calls) != 0 || retry.State.Get(ctx, &got).HasError() ||
+		len(got.Mounts) != 1 || got.Mounts[0].HostPath.ValueString() != "/manual" {
+		t.Fatalf("calls=%v state=%v diagnostics=%v", c.calls, got.Mounts, retry.Diagnostics)
+	}
 }
