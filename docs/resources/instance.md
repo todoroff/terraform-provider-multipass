@@ -139,7 +139,7 @@ Both `mounts.host_path` and `mounts.instance_path` must be non-empty. Each targe
 
 The default local daemon can report a symlinked mount source by its resolved path. The provider recognizes that path during updates and launch recovery. With `server_address` or `MULTIPASS_SERVER_ADDRESS` set, use the canonical source path on the daemon host because symlinks on the Terraform host may point elsewhere.
 
-Updates inspect the current mounts before changing targets. A retry skips removals that already succeeded and reuses matching mounts. If a changed target belongs to another source, the update stops and leaves that mount intact. Other mounts, including the primary instance's automatic home mount, stay in place. The provider refuses to unmount a path containing a colon because the CLI can interpret it as a request to unmount every directory on the VM.
+When the mount configuration changes, the provider checks all configured targets and restores any missing mounts. A retry skips removals that already succeeded and reuses matching mounts. If a target belongs to another source, the update stops and leaves that mount intact. Other mounts, including the primary instance's automatic home mount, stay in place. The provider refuses to unmount a path containing a colon because the CLI can interpret it as a request to unmount every directory on the VM.
 
 Multipass hides saved mount definitions while `local.privileged-mounts` is disabled. If the mount list is empty and the provider cannot confirm that mounts are enabled, mount changes stop and Terraform retains the recorded mounts.
 

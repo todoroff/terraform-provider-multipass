@@ -161,6 +161,46 @@ func TestMountUpdateOnlyTouchesChangedTargets(t *testing.T) {
 	}
 }
 
+func TestMountUpdateRestoresMissingManagedTargets(t *testing.T) {
+	for _, tc := range []struct {
+		name, source, live string
+		wantError          bool
+		wantManaged        int
+		wantSource         string
+		wantCalls          []string
+	}{
+		{"missing", "/keep", "", false, 2, "/keep", []string{"mount /keep vm:/keep", "mount /new vm:/new"}},
+		{"cannot restore", "/missing-new-host-data", "", true, 0, "", []string{"mount /missing-new-host-data vm:/keep"}},
+		{"occupied", "/keep", "/manual", true, 1, "/manual", nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			c := newMountUpdateClient(map[string]string{"/extra": "/other"})
+			if tc.live != "" {
+				c.attached["/keep"] = tc.live
+			}
+			r := &instanceResource{client: c, commandTimeout: time.Second}
+			s := resourceSchema(r)
+			typ := s.Type().TerraformType(ctx).(tftypes.Object).AttributeTypes["mounts"].(tftypes.List).ElementType
+			values := resizeValues()
+			keep := mountValue(typ, tc.source, "/keep")
+			values["mounts"] = []tftypes.Value{keep}
+			state := tfsdk.State{Schema: s, Raw: resourceValue(s, values)}
+			values["mounts"] = []tftypes.Value{keep, mountValue(typ, "/new", "/new")}
+			resp := resource.UpdateResponse{State: state}
+			r.Update(ctx, resource.UpdateRequest{State: state, Plan: tfsdk.Plan{Schema: s, Raw: resourceValue(s, values)}}, &resp)
+			var got instanceResourceModel
+			if resp.Diagnostics.HasError() != tc.wantError || !reflect.DeepEqual(c.calls, tc.wantCalls) ||
+				c.attached["/extra"] != "/other" || resp.State.Get(ctx, &got).HasError() {
+				t.Fatalf("calls=%v attached=%v diagnostics=%v", c.calls, c.attached, resp.Diagnostics)
+			}
+			if len(got.Mounts) != tc.wantManaged || c.attached["/keep"] != tc.wantSource {
+				t.Fatalf("wrong state: mounts=%v attached=%v", got.Mounts, c.attached)
+			}
+		})
+	}
+}
+
 func TestRelativeUnmountUsesDaemonTarget(t *testing.T) {
 	for _, tc := range []struct{ daemon, target string }{
 		{"1.16.1", "project"},

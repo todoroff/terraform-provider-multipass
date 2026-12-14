@@ -89,9 +89,7 @@ func (r *instanceResource) inspectMounts(ctx context.Context, name string) (map[
 // A timed-out CLI command may already have taken effect. Check the live
 // targets before retrying and record each confirmed change in partial state.
 func (r *instanceResource) applyMountChanges(ctx context.Context, state *instanceResourceModel, desired []mountConfigModel) error {
-	remove := mountDifference(state.Mounts, desired)
-	add := mountDifference(desired, state.Mounts)
-	if len(remove) == 0 && len(add) == 0 {
+	if slices.Equal(state.Mounts, desired) {
 		return nil
 	}
 	name := state.Name.ValueString()
@@ -99,13 +97,19 @@ func (r *instanceResource) applyMountChanges(ctx context.Context, state *instanc
 	if err != nil {
 		return err
 	}
+	// Compute additions from confirmed mounts. A missing target must be
+	// restored even when its configuration is unchanged.
+	state.Mounts = slices.DeleteFunc(state.Mounts, func(config mountConfigModel) bool {
+		_, present := attached[r.mountTarget(config.InstancePath.ValueString())]
+		return !present
+	})
 	// Older state may contain two spellings of a target that is still wanted.
 	replacements := make(map[string]models.Mount, len(desired))
 	for _, config := range desired {
 		mount := mountConfigToModel(config)
 		replacements[r.mountTarget(mount.InstancePath)] = mount
 	}
-	for _, config := range remove {
+	for _, config := range mountDifference(state.Mounts, desired) {
 		mount := mountConfigToModel(config)
 		target := r.mountTarget(mount.InstancePath)
 		// If the old source is gone or the replacement is already in place,
@@ -124,7 +128,15 @@ func (r *instanceResource) applyMountChanges(ctx context.Context, state *instanc
 			return current.InstancePath.Equal(config.InstancePath)
 		})
 	}
-	for _, config := range add {
+	// A retained target may have been reassigned outside Terraform.
+	for _, config := range state.Mounts {
+		mount := mountConfigToModel(config)
+		target := r.mountTarget(mount.InstancePath)
+		if !r.sameMountSourceAndMode(attached[target], mount) {
+			return fmt.Errorf("mount target %q on %q is now in use by %q", target, name, attached[target].HostPath)
+		}
+	}
+	for _, config := range mountDifference(desired, state.Mounts) {
 		mount := mountConfigToModel(config)
 		target := r.mountTarget(mount.InstancePath)
 		if existing, ok := attached[target]; ok {
