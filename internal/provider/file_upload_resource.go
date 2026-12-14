@@ -72,7 +72,7 @@ func (r *fileUploadResource) Schema(ctx context.Context, _ resource.SchemaReques
 		Attributes: map[string]schema.Attribute{
 			"resolved_destination": schema.StringAttribute{
 				Computed:      true,
-				Description:   "Exact remote path owned by this upload, including the child name when destination is a directory. Unset for legacy recursive uploads until a successful update records ownership.",
+				Description:   "Exact remote path owned by this upload, including the child name when destination is a directory. Unset while legacy ownership is unknown.",
 				PlanModifiers: []planmodifier.String{stringplanmodifier.UseNonNullStateForUnknown()},
 			},
 			"directory": schema.BoolAttribute{
@@ -294,7 +294,12 @@ func (r *fileUploadResource) Read(ctx context.Context, req resource.ReadRequest,
 			resp.Diagnostics.AddWarning("Upload ownership check deferred", fmt.Sprintf("Start instance %q and refresh again to verify which path belongs to this upload.", state.Instance.ValueString()))
 		}
 	} else {
+		unverified := unverifiedLegacyFile(&state)
 		if err := r.resolveLegacyUpload(ctx, &state); err != nil {
+			if errors.Is(err, errUnknownLegacyDestination) {
+				recordMissingUpload(ctx, &state, resp)
+				return
+			}
 			resp.Diagnostics.AddError("Unknown upload ownership", err.Error())
 			return
 		}
@@ -304,6 +309,10 @@ func (r *fileUploadResource) Read(ctx context.Context, req resource.ReadRequest,
 		kind, err := r.remotePathKind(ctx, state.Instance.ValueString(), dest)
 		if err != nil {
 			resp.Diagnostics.AddError("Failed to inspect owned path", fmt.Sprintf("Could not check %q on instance %q. %v", dest, state.Instance.ValueString(), err))
+			return
+		}
+		if unverified && kind != "missing" {
+			resp.Diagnostics.AddWarning("Legacy upload destination occupied", fmt.Sprintf("The path %q appeared after the original destination went missing. The upload cannot claim it. Inspect the guest and move the conflicting path aside or choose a new destination.", dest))
 			return
 		}
 		if kind == "missing" {
@@ -322,12 +331,26 @@ func (r *fileUploadResource) Read(ctx context.Context, req resource.ReadRequest,
 // being recreated. A fresh create could select a different child after a
 // source rename. An import has no payload to restore.
 func recordMissingUpload(ctx context.Context, state *fileUploadResourceModel, resp *resource.ReadResponse) {
-	if !hasStringValue(state.ResolvedDestination) || importedUpload(state) {
+	if importedUpload(state) || legacyRecursiveUpload(state) {
 		resp.State.RemoveResource(ctx)
 		return
 	}
-	state.ContentHash = types.StringNull()
+	if !hasStringValue(state.ResolvedDestination) {
+		// Without the original destination (or VM), we cannot tell whether
+		// a pre-2.2 file transfer wrote to this path or a child of it.
+		resp.Diagnostics.AddWarning("Legacy upload destination is unknown", errUnknownLegacyDestination.Error())
+		state.Directory = types.BoolValue(false)
+	} else {
+		state.ContentHash = types.StringNull()
+	}
 	resp.Diagnostics.Append(resp.State.Set(ctx, state)...)
+}
+
+// A 2.1 file upload starts with neither field. Once we have seen its
+// destination disappear, remember the file type but leave the path unset.
+// A later refresh must not adopt a new occupant at either possible path.
+func unverifiedLegacyFile(state *fileUploadResourceModel) bool {
+	return !hasStringValue(state.ResolvedDestination) && state.Directory.Equal(types.BoolValue(false)) && !importedUpload(state)
 }
 
 // A cleared hash on a recorded upload reserves the path for restoration only.
@@ -365,7 +388,7 @@ func (r *fileUploadResource) Update(ctx context.Context, req resource.UpdateRequ
 
 	// A stopped guest can defer ownership discovery until apply. Resolve
 	// the previous payload before using any new source or inline content.
-	requireMissing := pendingUploadRestoration(&state)
+	requireMissing := pendingUploadRestoration(&state) || unverifiedLegacyFile(&state)
 	var err error
 	switch {
 	case ambiguousRelativeUpload(&state):
@@ -374,11 +397,15 @@ func (r *fileUploadResource) Update(ctx context.Context, req resource.UpdateRequ
 		if !hasStringValue(state.ResolvedDestination) {
 			state.ResolvedDestination = state.Destination
 		}
-		err = r.resolveUploadDestination(ctx, &state, "")
+		err = r.resolveUploadDestination(ctx, &state, "", false)
 	case !legacyRecursiveUpload(&state) && (!hasStringValue(state.ResolvedDestination) || state.Directory.IsNull()):
 		err = r.resolveLegacyUpload(ctx, &state)
 	}
 	if err != nil {
+		if errors.Is(err, errUnknownLegacyDestination) {
+			// A deferred refresh may discover the loss for the first time here.
+			resp.Diagnostics.Append(resp.State.Set(ctx, &state)...)
+		}
 		resp.Diagnostics.AddError("Unknown upload ownership", err.Error())
 		return
 	}
@@ -405,7 +432,7 @@ func (r *fileUploadResource) Delete(ctx context.Context, req resource.DeleteRequ
 	}
 
 	instance := state.Instance.ValueString()
-	if legacyRecursiveUpload(&state) || ambiguousRelativeUpload(&state) {
+	if (!hasStringValue(state.ResolvedDestination) && !importedUpload(&state)) || ambiguousRelativeUpload(&state) {
 		resp.Diagnostics.AddWarning("Legacy upload files retained", fmt.Sprintf("Removed the upload from state without deleting remote files at %s:%s. The old state does not identify which path belongs to this upload. Inspect the guest before removing any retained files manually.", instance, state.Destination.ValueString()))
 		return
 	}
@@ -590,6 +617,8 @@ func upgradeLegacyUploadHash(model *fileUploadResourceModel) {
 	}
 }
 
+var errUnknownLegacyDestination = errors.New("The destination disappeared before the provider could determine whether it was a file or a directory. If it was a directory, restore it and refresh again. If it was a file, check for conflicting files before explicitly replacing the upload.")
+
 func (r *fileUploadResource) resolveLegacyUpload(ctx context.Context, model *fileUploadResourceModel) error {
 	// Before 2.2, imports stored the exact path only in destination. No
 	// transfer took place, so there is no child filename to append.
@@ -601,7 +630,6 @@ func (r *fileUploadResource) resolveLegacyUpload(ctx context.Context, model *fil
 		if hasStringValue(model.Source) {
 			base = filepath.Base(model.Source.ValueString())
 		}
-		model.Directory = types.BoolValue(false)
 	} else if model.Directory.IsNull() || model.Directory.IsUnknown() {
 		kind, err := r.remotePathKind(ctx, model.Instance.ValueString(), model.ResolvedDestination.ValueString())
 		if err != nil {
@@ -609,10 +637,10 @@ func (r *fileUploadResource) resolveLegacyUpload(ctx context.Context, model *fil
 		}
 		model.Directory = types.BoolValue(kind == "directory")
 	}
-	return r.resolveUploadDestination(ctx, model, base)
+	return r.resolveUploadDestination(ctx, model, base, true)
 }
 
-func (r *fileUploadResource) resolveUploadDestination(ctx context.Context, model *fileUploadResourceModel, base string) error {
+func (r *fileUploadResource) resolveUploadDestination(ctx context.Context, model *fileUploadResourceModel, base string, legacyFile bool) error {
 	if !hasStringValue(model.ResolvedDestination) {
 		dest := model.Destination.ValueString()
 		if dest == "" {
@@ -621,6 +649,15 @@ func (r *fileUploadResource) resolveUploadDestination(ctx context.Context, model
 		kind, err := r.remotePathKind(ctx, model.Instance.ValueString(), dest)
 		if err != nil {
 			return err
+		}
+		if legacyFile {
+			// Once the destination has disappeared, only a directory lets
+			// us identify a child without claiming a replacement file.
+			unverified := unverifiedLegacyFile(model)
+			model.Directory = types.BoolValue(false)
+			if kind == "missing" || (unverified && kind != "directory") {
+				return errUnknownLegacyDestination
+			}
 		}
 		if kind == "directory" {
 			dest = guestChildPath(dest, base)
@@ -673,7 +710,7 @@ func (r *fileUploadResource) transferUpload(ctx context.Context, model *fileUplo
 		return
 	}
 	model.Directory = types.BoolValue(directory)
-	if err := r.resolveUploadDestination(ctx, model, base); err != nil {
+	if err := r.resolveUploadDestination(ctx, model, base, false); err != nil {
 		diags.AddError("Invalid upload ownership", err.Error())
 		return
 	}

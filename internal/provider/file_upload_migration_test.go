@@ -15,6 +15,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-go/tfprotov6"
 	"github.com/hashicorp/terraform-plugin-go/tftypes"
 	"github.com/todoroff/terraform-provider-multipass/internal/models"
+	"github.com/todoroff/terraform-provider-multipass/internal/multipasscli"
 )
 
 // Exercise the framework's computed-value planning before applying an upload.
@@ -116,6 +117,137 @@ func TestDeferredFileUploadUpdate(t *testing.T) {
 			}
 			if next := planUploadUpdate(t, update.State, values); !next.Raw.Equal(update.State.Raw) {
 				t.Fatalf("unexpected second update: %s", next.Raw)
+			}
+		})
+	}
+}
+
+func TestLegacyFileUploadMissingDestination(t *testing.T) {
+	for _, mode := range []string{"source", "inline", "missing VM"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx := context.Background()
+			client := &uploadOwnershipClient{paths: map[string]string{}}
+			r := &fileUploadResource{client: client, commandTimeout: time.Second}
+			s := resourceSchema(r)
+			values := map[string]any{
+				"instance": "vm", "destination": "/shared", "recursive": false, "create_parents": true,
+				"id": "vm:/shared", "content_hash": hashBytes([]byte("old")),
+			}
+			child := "/shared/old.conf"
+			if mode == "inline" {
+				values["content"] = "old"
+				child = "/shared/stream_output.dat"
+			} else {
+				src := filepath.Join(t.TempDir(), "old.conf")
+				if err := os.WriteFile(src, []byte("old"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				values["source"] = src
+			}
+			// The 2.1 state cannot distinguish /shared from a file inside it.
+			state := tfsdk.State{Schema: s, Raw: resourceValue(s, values)}
+			delete(values, "id")
+			delete(values, "content_hash")
+			if mode == "missing VM" {
+				r.client = &testClient{getInstance: func(context.Context, string) (*models.Instance, error) {
+					return nil, multipasscli.ErrNotFound
+				}}
+			}
+			read := resource.ReadResponse{State: state}
+			r.Read(ctx, resource.ReadRequest{State: state}, &read)
+			var model fileUploadResourceModel
+			if read.Diagnostics.HasError() || read.Diagnostics.WarningsCount() != 1 || read.State.Get(ctx, &model).HasError() ||
+				!model.ResolvedDestination.IsNull() || model.ContentHash.ValueString() != hashBytes([]byte("old")) {
+				t.Fatalf("refresh guessed an unrecorded destination: %s %v", read.State.Raw, read.Diagnostics)
+			}
+			if plan := planUploadUpdate(t, read.State, values); !plan.Raw.Equal(read.State.Raw) {
+				t.Fatalf("missing destination scheduled a transfer: %s", plan.Raw)
+			}
+
+			// An unrelated edit must not turn the missing parent into a file either.
+			r.client = client
+			values["create_parents"] = false
+			update := resource.UpdateResponse{State: read.State}
+			r.Update(ctx, resource.UpdateRequest{State: read.State, Plan: planUploadUpdate(t, read.State, values)}, &update)
+			if !update.Diagnostics.HasError() || !update.State.Raw.Equal(read.State.Raw) || len(client.paths) != 0 {
+				t.Fatalf("update wrote to an unknown path: %v %v", client.paths, update.Diagnostics)
+			}
+			calls := len(client.calls)
+			del := resource.DeleteResponse{State: read.State}
+			r.Delete(ctx, resource.DeleteRequest{State: read.State}, &del)
+			if del.Diagnostics.HasError() || len(client.calls) != calls {
+				t.Fatalf("destroy acted on an unknown path: %v %v", client.calls[calls:], del.Diagnostics)
+			}
+
+			// Recreating the parent resolves the old basename and permits restoration.
+			values["create_parents"] = true
+			client.paths["/shared"] = "directory"
+			state = read.State
+			read = resource.ReadResponse{State: state}
+			r.Read(ctx, resource.ReadRequest{State: state}, &read)
+			if len(read.Diagnostics) != 0 || read.State.Get(ctx, &model).HasError() ||
+				model.ResolvedDestination.ValueString() != child || !pendingUploadRestoration(&model) {
+				t.Fatalf("missing child was not identified: %s %v", read.State.Raw, read.Diagnostics)
+			}
+			update = resource.UpdateResponse{State: read.State}
+			r.Update(ctx, resource.UpdateRequest{State: read.State, Plan: planUploadUpdate(t, read.State, values)}, &update)
+			if update.Diagnostics.HasError() || client.paths[child] != "old" || client.paths["/shared"] != "directory" {
+				t.Fatalf("restored the wrong file: %v %v", client.paths, update.Diagnostics)
+			}
+		})
+	}
+}
+
+func TestLegacyFileUploadDoesNotAdoptReplacement(t *testing.T) {
+	for _, mode := range []string{"refresh", "deferred update"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx := context.Background()
+			client := &uploadOwnershipClient{paths: map[string]string{}}
+			r := &fileUploadResource{client: client, commandTimeout: time.Second}
+			s := resourceSchema(r)
+			state := tfsdk.State{Schema: s, Raw: resourceValue(s, map[string]any{
+				"id": "vm:/shared", "instance": "vm", "destination": "/shared", "recursive": false,
+				"create_parents": true, "content": "old", "content_hash": hashBytes([]byte("old")),
+			})}
+			inputs := map[string]any{"instance": "vm", "destination": "/shared", "content": "new"}
+			if mode == "deferred update" {
+				r.client = &stoppedUploadClient{client}
+			}
+			read := resource.ReadResponse{State: state}
+			r.Read(ctx, resource.ReadRequest{State: state}, &read)
+			if read.Diagnostics.HasError() {
+				t.Fatal(read.Diagnostics)
+			}
+			state = read.State
+			r.client = client
+			if mode == "deferred update" {
+				update := resource.UpdateResponse{State: state}
+				r.Update(ctx, resource.UpdateRequest{State: state, Plan: planUploadUpdate(t, state, inputs)}, &update)
+				if !update.Diagnostics.HasError() || len(client.paths) != 0 {
+					t.Fatalf("wrote to missing destination during apply: %v %v", client.paths, update.Diagnostics)
+				}
+				state = update.State
+			}
+
+			// A replacement can occupy either possible location before the next refresh.
+			for _, occupied := range []string{"/shared", "/shared/stream_output.dat"} {
+				client.paths["/shared"] = "directory"
+				client.paths[occupied] = "unrelated"
+				retry := resource.ReadResponse{State: state}
+				r.Read(ctx, resource.ReadRequest{State: state}, &retry)
+				if retry.Diagnostics.HasError() || retry.Diagnostics.WarningsCount() != 1 || !retry.State.Raw.Equal(state.Raw) {
+					t.Fatalf("refresh claimed %s: %s %v", occupied, retry.State.Raw, retry.Diagnostics)
+				}
+				update := resource.UpdateResponse{State: retry.State}
+				r.Update(ctx, resource.UpdateRequest{State: retry.State, Plan: planUploadUpdate(t, retry.State, inputs)}, &update)
+				if !update.Diagnostics.HasError() || !update.State.Raw.Equal(state.Raw) || client.paths[occupied] != "unrelated" {
+					t.Fatalf("update claimed %s: %v %v", occupied, client.paths, update.Diagnostics)
+				}
+				del := resource.DeleteResponse{State: update.State}
+				r.Delete(ctx, resource.DeleteRequest{State: update.State}, &del)
+				if del.Diagnostics.HasError() || client.paths[occupied] != "unrelated" {
+					t.Fatalf("destroy removed %s: %v %v", occupied, client.paths, del.Diagnostics)
+				}
 			}
 		})
 	}

@@ -60,7 +60,7 @@ Exactly one of `source` or `content` must be provided.
 * `id` – Canonical identifier of the form `<instance>:<destination>`.
 * `content_hash` – SHA256 hash of the payload used for drift detection.
 * `resolved_destination` – Exact remote path owned by the resource, including the child filename when uploading into an existing directory. New directory uploads and imports record an absolute guest path. Older uploads and imports may have an unset or ambiguous relative path, as described below.
-* `directory` – Whether the owned payload is a directory. Unset when legacy ownership is unknown.
+* `directory` – Whether the payload is a directory. Older state can identify a file even when its exact guest path is unknown.
 
 ## Behavior & Notes
 
@@ -99,6 +99,10 @@ Referencing the whole VM also replaces the upload for in-place VM updates. Use a
 Refresh checks the guest only when the instance is running. For older file uploads and imports with incomplete ownership information, refresh preserves the existing state and warns if the check must wait. If an update happens first, it resolves the previous upload using the source name in state. This preserves the original guest filename even if you changed the local source or switched to inline content.
 
 An absolute path imported before version 2.2 identifies the exact file or directory. For example, an import of `vm:/srv/app` keeps `/srv/app` as its root when the first update merges a local directory into it.
+
+**Files without a recorded path.** Before version 2.2, a transfer of `old.conf` to `/shared` could write either `/shared` or `/shared/old.conf`. If the destination or VM disappears before the provider identifies the file, refresh warns and keeps the original hash. Updates stop while the path is uncertain. Destroy leaves unverified files in place.
+
+If `/shared` was a directory, recreate it and refresh again. The provider can then restore the missing child using the original filename, or `stream_output.dat` for inline content. A file that appears at either location after the loss remains unowned. If `/shared` was the file itself, check for conflicting files before explicitly replacing the upload.
 
 **Relative imports and recorded relative directories.** Older versions could inspect an import or merge a directory in a mounted working directory and record only a relative path. An import that has never transferred a payload could therefore refer to a different file than the one under the guest home. Ordinary file transfers already used the guest home and keep their recorded paths.
 
