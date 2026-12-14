@@ -98,7 +98,7 @@ Referencing the whole VM also replaces the upload for in-place VM updates. Use a
 
 Refresh checks the guest only when the instance is running. For older file uploads and imports with incomplete ownership information, refresh preserves the existing state and warns if the check must wait. If an update happens first, it resolves the previous upload using the source name in state. This preserves the original guest filename even if you changed the local source or switched to inline content.
 
-An absolute path imported before version 2.2 identifies the exact file or directory. For example, an import of `vm:/srv/app` keeps `/srv/app` as its root when the first update merges a local directory into it.
+An absolute path imported before version 2.2 identifies the exact file or directory. For example, an import of `vm:/srv/app` keeps `/srv/app` as its root when the first update merges a local directory into it. If versions 2.2.0 through 2.3.1 recorded `/srv/app/stream_output.dat` during refresh, the provider restores the imported root automatically. This correction applies only to imports that have never transferred a payload. Destroy removes the entire imported directory.
 
 **Files without a recorded path.** Before version 2.2, a transfer of `old.conf` to `/shared` could write either `/shared` or `/shared/old.conf`. If the destination or VM disappears before the provider identifies the file, refresh warns and keeps the original hash. Updates stop while the path is uncertain. Destroy leaves unverified files in place.
 

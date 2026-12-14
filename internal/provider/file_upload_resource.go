@@ -196,6 +196,10 @@ func (r *fileUploadResource) ModifyPlan(ctx context.Context, req resource.Modify
 		// A local edit can be the first change in the plan. The framework
 		// hasn't marked ownership deferred during refresh as unknown yet.
 		if !plan.ContentHash.Equal(state.ContentHash) || !req.Plan.Raw.Equal(req.State.Raw) {
+			// A skipped or deferred refresh can leave the guessed child in the plan.
+			if state.repairLegacyDirectoryImport() {
+				plan.ResolvedDestination, plan.Directory = state.ResolvedDestination, state.Directory
+			}
 			// Relative directories and imports acquire an absolute guest path.
 			if !hasStringValue(state.ResolvedDestination) || needsAbsoluteUploadPath(&state) {
 				plan.ResolvedDestination = types.StringUnknown()
@@ -388,6 +392,7 @@ func (r *fileUploadResource) Update(ctx context.Context, req resource.UpdateRequ
 
 	// A stopped guest can defer ownership discovery until apply. Resolve
 	// the previous payload before using any new source or inline content.
+	state.repairLegacyDirectoryImport()
 	requireMissing := pendingUploadRestoration(&state) || unverifiedLegacyFile(&state)
 	var err error
 	switch {
@@ -577,6 +582,19 @@ func importedUpload(model *fileUploadResourceModel) bool {
 	return model.Source.IsNull() && model.Content.IsNull()
 }
 
+// Versions 2.2.0 through 2.3.1 appended the inline filename when refreshing
+// a pre-2.2 import, but only after finding a directory at the imported path.
+// Match their exact path.Join result and leave real transfers alone.
+func (m *fileUploadResourceModel) repairLegacyDirectoryImport() bool {
+	if !importedUpload(m) || !m.ContentHash.IsNull() || !m.Directory.Equal(types.BoolValue(false)) ||
+		m.ResolvedDestination.ValueString() != guestpath.Join(m.Destination.ValueString(), "stream_output.dat") {
+		return false
+	}
+	m.ResolvedDestination = m.Destination
+	m.Directory = types.BoolValue(true)
+	return true
+}
+
 // Ordinary file uploads always used the transfer directory. Directory merges
 // and imports could use the mapped working directory in older releases.
 func needsAbsoluteUploadPath(model *fileUploadResourceModel) bool {
@@ -620,6 +638,7 @@ func upgradeLegacyUploadHash(model *fileUploadResourceModel) {
 var errUnknownLegacyDestination = errors.New("The destination disappeared before the provider could determine whether it was a file or a directory. If it was a directory, restore it and refresh again. If it was a file, check for conflicting files before explicitly replacing the upload.")
 
 func (r *fileUploadResource) resolveLegacyUpload(ctx context.Context, model *fileUploadResourceModel) error {
+	model.repairLegacyDirectoryImport()
 	// Before 2.2, imports stored the exact path only in destination. No
 	// transfer took place, so there is no child filename to append.
 	if importedUpload(model) && !hasStringValue(model.ResolvedDestination) {
