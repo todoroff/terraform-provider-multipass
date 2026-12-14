@@ -119,6 +119,29 @@ func TestFileDownloadDirectoryContents(t *testing.T) {
 	}
 }
 
+func TestFileDownloadSkipsCleanupWhenArchiveNeverStarted(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	startErr := fmt.Errorf("%w: %w", multipasscli.ErrNotStarted, ctx.Err())
+	r := &fileDownloadResource{client: &testClient{
+		exec: func(_ context.Context, _ string, args []string) error {
+			if args[0] != "tar" {
+				t.Fatalf("unexpected guest command after archive failed to start: %v", args)
+			}
+			return startErr
+		},
+		transferCapture: func(context.Context, multipasscli.TransferOptions) ([]byte, error) {
+			t.Fatal("attempted transfer without an archive")
+			return nil, nil
+		},
+	}}
+	model := fileDownloadResourceModel{Instance: types.StringValue("vm"), Source: types.StringValue("logs")}
+	_, d := r.fetchDirectoryTar(ctx, &model)
+	if d.ErrorsCount() != 1 || d.Errors()[0].Detail() != startErr.Error() || d.WarningsCount() != 0 {
+		t.Fatalf("expected only the original start failure, got %v", d)
+	}
+}
+
 func TestFileDownloadCleansGuestArchive(t *testing.T) {
 	for _, tc := range []struct {
 		name, interrupt string

@@ -4,6 +4,7 @@ import (
 	"archive/tar"
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"io/fs"
@@ -598,9 +599,18 @@ func (r *fileDownloadResource) fetchDirectoryTar(ctx context.Context, model *fil
 	}
 
 	tmpTar := fmt.Sprintf("/tmp/multipass-download-%d.tar", time.Now().UnixNano())
+	// Archive contents, matching the direct-transfer path's directory layout.
+	// Keeping source relative also preserves Multipass's guest working directory.
+	createCmd := []string{"tar", "-C", source, "-cf", tmpTar, "."}
+	archiveErr := r.client.Exec(ctx, instance, createCmd)
+
 	// Even a failed tar can leave a partial archive. Give cleanup its own
 	// deadline in case the original operation timed out or was canceled.
 	defer func() {
+		if errors.Is(archiveErr, multipasscli.ErrNotStarted) {
+			// A cleanup exec could start a stopped VM for a nonexistent archive.
+			return
+		}
 		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 		defer cancel()
 		if err := r.client.Exec(cleanupCtx, instance, []string{"rm", "-f", tmpTar}); err != nil {
@@ -609,11 +619,8 @@ func (r *fileDownloadResource) fetchDirectoryTar(ctx context.Context, model *fil
 		}
 	}()
 
-	// Archive contents, matching the direct-transfer path's directory layout.
-	// Keeping source relative also preserves Multipass's guest working directory.
-	createCmd := []string{"tar", "-C", source, "-cf", tmpTar, "."}
-	if err := r.client.Exec(ctx, instance, createCmd); err != nil {
-		diags.AddError("Failed to archive remote directory", err.Error())
+	if archiveErr != nil {
+		diags.AddError("Failed to archive remote directory", archiveErr.Error())
 		return nil, diags
 	}
 
