@@ -72,6 +72,26 @@ Exactly one of `source` or `content` must be provided.
 
 Directory hashes include entry boundaries and types. For unchanged legacy recursive uploads, refresh upgrades the stored hash without transferring files. Changed local payloads still produce an update plan.
 
+### Replacing a VM with the same name
+
+When the guest is running, refresh checks the recorded `resolved_destination`. A missing file or directory causes Terraform to plan a new upload. A type mismatch or failed inspection reports an error and preserves the existing ownership record. The hash covers the local payload, so refresh cannot detect remote edits or missing files inside an existing directory.
+
+Refresh runs before Terraform replaces the VM. To repeat an upload in the same apply even when the VM name stays the same, add a [`replace_triggered_by`](https://developer.hashicorp.com/terraform/language/meta-arguments/lifecycle#replace_triggered_by) rule to the upload:
+
+```hcl
+resource "multipass_file_upload" "config" {
+  instance    = multipass_instance.dev.name
+  destination = "/home/ubuntu/app.conf"
+  source      = "${path.module}/files/app.conf"
+
+  lifecycle {
+    replace_triggered_by = [multipass_instance.dev]
+  }
+}
+```
+
+Referencing the whole VM also replaces the upload for in-place VM updates. Use a specific attribute such as `multipass_instance.dev.image` to trigger replacement only when that attribute changes.
+
 ### Upgrading existing upload state
 
 Existing configurations and state continue to work without re-import or changing `destination`. Refresh checks the guest only when the instance is running. For older file uploads and imports with incomplete ownership information, refresh preserves the existing state and warns if the check must wait. Start the instance and refresh again to resolve the owned path and type.

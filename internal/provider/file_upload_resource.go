@@ -279,9 +279,27 @@ func (r *fileUploadResource) Read(ctx context.Context, req resource.ReadRequest,
 		if !hasStringValue(state.ResolvedDestination) || state.Directory.IsNull() || state.Directory.IsUnknown() {
 			resp.Diagnostics.AddWarning("Upload ownership check deferred", fmt.Sprintf("Start instance %q and refresh again to verify which path belongs to this upload.", state.Instance.ValueString()))
 		}
-	} else if err := r.resolveLegacyUpload(ctx, &state); err != nil {
-		resp.Diagnostics.AddError("Unknown upload ownership", err.Error())
-		return
+	} else {
+		if err := r.resolveLegacyUpload(ctx, &state); err != nil {
+			resp.Diagnostics.AddError("Unknown upload ownership", err.Error())
+			return
+		}
+		// The VM name and the configured destination can both survive replacement.
+		// Check the exact uploaded child, which may have disappeared independently.
+		dest := state.ResolvedDestination.ValueString()
+		kind, err := r.remotePathKind(ctx, state.Instance.ValueString(), dest)
+		if err != nil {
+			resp.Diagnostics.AddError("Failed to inspect owned path", fmt.Sprintf("Could not check %q on instance %q. %v", dest, state.Instance.ValueString(), err))
+			return
+		}
+		if kind == "missing" {
+			resp.State.RemoveResource(ctx)
+			return
+		}
+		if state.Directory.ValueBool() != (kind == "directory") {
+			resp.Diagnostics.AddError("Destination type changed", fmt.Sprintf("The owned path %q is now a %s. Inspect the guest and restore the expected type or remove the conflicting path before retrying.", dest, kind))
+			return
+		}
 	}
 	resp.Diagnostics.Append(resp.State.Set(ctx, &state)...)
 }
@@ -437,7 +455,26 @@ func (r *fileUploadResource) prepareLocalSource(model *fileUploadResourceModel) 
 }
 
 func (r *fileUploadResource) remotePathKind(ctx context.Context, instance, dest string) (string, error) {
-	out, err := r.client.ExecCapture(ctx, instance, []string{"sh", "-c", `if [ -d "$1" ]; then printf directory; elif [ -e "$1" ] || [ -L "$1" ]; then printf file; else printf missing; fi`, "sh", dest})
+	// A negative existence test can also mean the guest user cannot search
+	// an ancestor. Require access to the nearest existing parent before
+	// reporting a missing path and relinquishing ownership on refresh.
+	const inspect = `if [ -d "$1" ]; then
+    printf directory
+elif [ -e "$1" ] || [ -L "$1" ]; then
+    printf file
+else
+    parent=$1
+    while [ ! -e "$parent" ] && [ ! -L "$parent" ]; do
+        case "$parent" in
+            .|/) exit 1 ;;
+            */*) parent=${parent%/*}; parent=${parent:-/} ;;
+            *) parent=. ;;
+        esac
+    done
+    [ -d "$parent" ] && [ -x "$parent" ] || exit 1
+    printf missing
+fi`
+	out, err := r.client.ExecCapture(ctx, instance, []string{"sh", "-c", inspect, "sh", dest})
 	if err != nil {
 		return "", err
 	}

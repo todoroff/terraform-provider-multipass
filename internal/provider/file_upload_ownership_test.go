@@ -5,9 +5,11 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -27,10 +29,11 @@ type uploadOwnershipClient struct {
 }
 
 func (c *uploadOwnershipClient) GetInstance(_ context.Context, name string) (*models.Instance, error) {
-	return &models.Instance{Name: name}, nil
+	return &models.Instance{Name: name, State: "Running"}, nil
 }
 
 func (c *uploadOwnershipClient) ExecCapture(_ context.Context, _ string, args []string) ([]byte, error) {
+	c.calls = append(c.calls, args)
 	if args[0] == "mktemp" {
 		c.paths["/tmp/multipass-upload.fixture"] = "directory"
 		return []byte("/tmp/multipass-upload.fixture\n"), nil
@@ -227,6 +230,128 @@ func TestUploadRefreshDefersGuestChecksUntilRunning(t *testing.T) {
 					t.Fatalf("expected a deferred ownership warning, got %v", read.Diagnostics)
 				}
 			})
+		}
+	}
+}
+
+func TestUploadRefreshAfterSameNameInstanceReplacement(t *testing.T) {
+	ctx := context.Background()
+	for _, directory := range []bool{false, true} {
+		t.Run(fmt.Sprintf("directory=%t", directory), func(t *testing.T) {
+			client := &uploadOwnershipClient{paths: map[string]string{"/shared": "directory", "/shared/other": "keep"}}
+			r := &fileUploadResource{client: client, commandTimeout: time.Second}
+			s := resourceSchema(r)
+			values := map[string]any{"instance": "vm", "destination": "/shared", "create_parents": true, "recursive": directory}
+			owned := "/shared/stream_output.dat"
+			if directory {
+				src := t.TempDir()
+				values["source"] = src
+				owned = path.Join("/shared", filepath.Base(src))
+			} else {
+				values["content"] = "config"
+			}
+			plan := tfsdk.Plan{Schema: s, Raw: resourceValue(s, values)}
+			create := func() tfsdk.State {
+				t.Helper()
+				resp := resource.CreateResponse{State: tfsdk.State{Schema: s}}
+				r.Create(ctx, resource.CreateRequest{Plan: plan}, &resp)
+				if resp.Diagnostics.HasError() || client.paths[owned] == "" || client.paths["/shared/other"] != "keep" {
+					t.Fatalf("unexpected upload: %v %v", client.paths, resp.Diagnostics)
+				}
+				return resp.State
+			}
+			state := create()
+			read := resource.ReadResponse{State: state}
+			r.Read(ctx, resource.ReadRequest{State: state}, &read)
+			if read.Diagnostics.HasError() || !read.State.Raw.Equal(state.Raw) {
+				t.Fatalf("existing upload changed: %s %v", read.State.Raw, read.Diagnostics)
+			}
+
+			// A replacement VM may still have the configured parent directory.
+			client.paths = map[string]string{"/shared": "directory", "/shared/other": "keep"}
+			r.Read(ctx, resource.ReadRequest{State: state}, &read)
+			if read.Diagnostics.HasError() || !read.State.Raw.IsNull() {
+				t.Fatalf("missing owned path must be recreated: %s %v", read.State.Raw, read.Diagnostics)
+			}
+			create()
+		})
+	}
+}
+
+func TestUploadRefreshRetainsOwnershipOnInspectionFailure(t *testing.T) {
+	ctx := context.Background()
+	for _, tc := range []struct {
+		name      string
+		directory bool
+		output    string
+		err       error
+	}{
+		{name: "file became directory", output: "directory"},
+		{name: "directory became file", directory: true, output: "file"},
+		{name: "unexpected output", output: "unknown"},
+		{name: "guest unreachable", err: errors.New("connection failed")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client := &testClient{execCapture: func(_ context.Context, _ string, args []string) ([]byte, error) {
+				if args[len(args)-1] != "/shared/owned" {
+					t.Fatalf("unexpected inspection: %v", args)
+				}
+				return []byte(tc.output), tc.err
+			}}
+			r := &fileUploadResource{client: client}
+			s := resourceSchema(r)
+			state := tfsdk.State{Schema: s, Raw: resourceValue(s, map[string]any{
+				"id": "vm:/shared", "instance": "vm", "destination": "/shared",
+				"resolved_destination": "/shared/owned", "directory": tc.directory,
+			})}
+			read := resource.ReadResponse{State: state}
+			r.Read(ctx, resource.ReadRequest{State: state}, &read)
+			if !read.Diagnostics.HasError() || !read.State.Raw.Equal(state.Raw) {
+				t.Fatalf("expected inspection error without ownership changes: %s %v", read.State.Raw, read.Diagnostics)
+			}
+		})
+	}
+}
+
+func TestUploadRemotePathInspection(t *testing.T) {
+	sh, err := exec.LookPath("sh")
+	if err != nil {
+		t.Skip("guest path inspection requires a POSIX shell")
+	}
+	dir := t.TempDir()
+	if err := os.Mkdir(filepath.Join(dir, "shared directory"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "file"), []byte("payload"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	r := &fileUploadResource{client: &testClient{execCapture: func(_ context.Context, _ string, args []string) ([]byte, error) {
+		cmd := exec.Command(sh, args[1:]...)
+		cmd.Dir = dir
+		return cmd.Output()
+	}}}
+	ctx := context.Background()
+	for dest, want := range map[string]string{
+		"shared directory":              "directory",
+		"file":                          "file",
+		"missing":                       "missing",
+		"shared directory/missing/file": "missing",
+	} {
+		if got, err := r.remotePathKind(ctx, "vm", dest); err != nil || got != want {
+			t.Errorf("%s: got %q, %v, want %q", dest, got, err, want)
+		}
+	}
+	if _, err := r.remotePathKind(ctx, "vm", "file/child"); err == nil {
+		t.Error("non-directory parent reported as missing")
+	}
+	if runtime.GOOS != "windows" && os.Geteuid() != 0 {
+		parent := filepath.Join(dir, "shared directory")
+		if err := os.Chmod(parent, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		defer os.Chmod(parent, 0o700)
+		if _, err := r.remotePathKind(ctx, "vm", "shared directory/sub/child"); err == nil {
+			t.Error("inaccessible parent reported as missing")
 		}
 	}
 }
