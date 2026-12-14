@@ -291,13 +291,16 @@ func TestUploadRefreshAfterSameNameInstanceReplacement(t *testing.T) {
 
 func TestUploadRestorationRefusesReoccupiedPath(t *testing.T) {
 	for _, tc := range []struct {
-		name                 string
-		directory, missingVM bool
+		name                            string
+		directory, replacementDirectory bool
+		missingVM                       bool
 	}{
-		{"file", false, false},
-		{"directory", true, false},
-		{"replacement VM with file", false, true},
-		{"replacement VM with directory", true, true},
+		{name: "file"},
+		{name: "directory", directory: true, replacementDirectory: true},
+		{name: "file replaced by directory", replacementDirectory: true},
+		{name: "directory replaced by file", directory: true},
+		{name: "replacement VM with file", missingVM: true},
+		{name: "replacement VM with directory", directory: true, replacementDirectory: true, missingVM: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := context.Background()
@@ -332,7 +335,7 @@ func TestUploadRestorationRefusesReoccupiedPath(t *testing.T) {
 			// after refresh. A matching type doesn't imply ownership.
 			r.client = client
 			want := map[string]string{"/srv/app": "unrelated"}
-			if tc.directory {
+			if tc.replacementDirectory {
 				want = map[string]string{"/srv/app": "directory", "/srv/app/keep": "unrelated"}
 			}
 			for k, v := range want {
@@ -345,10 +348,19 @@ func TestUploadRestorationRefusesReoccupiedPath(t *testing.T) {
 			}
 			read = resource.ReadResponse{State: update.State}
 			r.Read(ctx, resource.ReadRequest{State: update.State}, &read)
+			if read.Diagnostics.HasError() || !read.State.Raw.Equal(update.State.Raw) {
+				t.Fatalf("refresh must preserve pending restoration: %s %v", read.State.Raw, read.Diagnostics)
+			}
+			retry := resource.UpdateResponse{State: read.State}
+			r.Update(ctx, resource.UpdateRequest{State: read.State, Plan: planUploadUpdate(t, read.State, inputs)}, &retry)
+			if retry.Diagnostics.ErrorsCount() != 1 || retry.Diagnostics.Errors()[0].Summary() != "Upload destination occupied" ||
+				!retry.State.Raw.Equal(read.State.Raw) || !reflect.DeepEqual(client.paths, want) {
+				t.Fatalf("retry adopted the replacement: %v %v", client.paths, retry.Diagnostics)
+			}
 			deleted := resource.DeleteResponse{State: read.State}
 			r.Delete(ctx, resource.DeleteRequest{State: read.State}, &deleted)
-			if read.Diagnostics.HasError() || deleted.Diagnostics.HasError() || !reflect.DeepEqual(client.paths, want) {
-				t.Fatalf("destroy removed the replacement: %v %v %v", client.paths, read.Diagnostics, deleted.Diagnostics)
+			if deleted.Diagnostics.HasError() || !reflect.DeepEqual(client.paths, want) {
+				t.Fatalf("destroy removed the replacement: %v %v", client.paths, deleted.Diagnostics)
 			}
 		})
 	}

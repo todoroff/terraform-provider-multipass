@@ -76,7 +76,7 @@ Directory hashes include entry boundaries and types. For unchanged legacy recurs
 
 When the guest is running, refresh checks the recorded `resolved_destination`. If that file, directory, or the VM itself is missing, the provider clears `content_hash` and plans an in-place transfer to the recorded path. For example, if you originally uploaded `old.conf` into `/shared` and later renamed the local source to `new.conf`, the provider restores `/shared/old.conf` and leaves `/shared/new.conf` alone. A type mismatch or failed inspection reports an error and preserves the existing ownership record. The hash covers the local payload, so refresh cannot detect remote edits or missing files inside an existing directory.
 
-Restoration requires the recorded path to remain absent. If the replacement image or another process has created a file or directory there, the update stops before writing. Inspect the guest and move the conflicting path aside or choose a different destination. Destroy leaves the new contents untouched while restoration is pending.
+Restoration requires the recorded path to remain absent. If the replacement image or another process has created a file or directory there, the update stops before writing. Inspect the guest and move the conflicting path aside or choose a different destination. While restoration is pending, you can destroy the resource or change its destination without disturbing the new contents, even if a directory replaced a file or vice versa.
 
 Refresh runs before Terraform replaces the VM. To repeat an upload in the same apply even when the VM name stays the same, add a [`replace_triggered_by`](https://developer.hashicorp.com/terraform/language/meta-arguments/lifecycle#replace_triggered_by) rule to the upload:
 

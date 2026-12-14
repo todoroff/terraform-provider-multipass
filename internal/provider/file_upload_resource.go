@@ -261,6 +261,12 @@ func (r *fileUploadResource) Read(ctx context.Context, req resource.ReadRequest,
 		return
 	}
 
+	// Once the upload is missing, any new occupant is unowned. Keep the
+	// pending state so destroy can proceed and Update can check before writing.
+	if pendingUploadRestoration(&state) {
+		return
+	}
+
 	if importedUpload(&state) && ambiguousRelativeUpload(&state) {
 		resp.Diagnostics.AddWarning("Relative upload import is ambiguous", fmt.Sprintf("The old import of %q could refer to a mounted working directory or the guest home. Destroy will retain both locations. Inspect the guest and choose an absolute destination before updating an existing path.", state.Destination.ValueString()))
 		resp.Diagnostics.Append(resp.State.Set(ctx, &state)...)
