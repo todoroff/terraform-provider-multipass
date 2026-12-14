@@ -158,8 +158,10 @@ func TestRelativeUnmountUsesDaemonTarget(t *testing.T) {
 	for _, tc := range []struct{ daemon, target string }{
 		{"1.16.1", "project"},
 		{"1.17.0", "/home/ubuntu/project"},
+		// A persisted mount created before upgrading the daemon retains its relative key.
+		{"1.17.0", "project"},
 	} {
-		t.Run(tc.daemon, func(t *testing.T) {
+		t.Run(tc.daemon+"/"+tc.target, func(t *testing.T) {
 			ctx := context.Background()
 			c := newMountUpdateClient(map[string]string{tc.target: "/host"})
 			r := &instanceResource{client: c, commandTimeout: time.Second, versions: models.VersionInfo{Client: "1.17.0", Daemon: tc.daemon}}

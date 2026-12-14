@@ -69,9 +69,9 @@ func (r *instanceResource) applyMountChanges(ctx context.Context, state *instanc
 			if !sameMountSourceAndMode(existing, mount) {
 				return fmt.Errorf("refusing to unmount %q on %q: it now belongs to %q", target, name, existing.HostPath)
 			}
-			mount.InstancePath = target
-			if err := r.client.Unmount(ctx, name, mount); err != nil {
-				return fmt.Errorf("unmounting %q on %q: %w", target, name, err)
+			// A daemon upgrade can leave the original relative key in its mount table.
+			if err := r.client.Unmount(ctx, name, existing); err != nil {
+				return fmt.Errorf("unmounting %q on %q: %w", existing.InstancePath, name, err)
 			}
 			delete(attached, target)
 		}
