@@ -675,3 +675,29 @@ func TestMountUpdateRejectsAmbiguousDaemonTargets(t *testing.T) {
 		t.Fatalf("calls=%v diagnostics=%v", c.calls, resp.Diagnostics)
 	}
 }
+
+func TestMountUpdateScopesDaemonAmbiguityToManagedTargets(t *testing.T) {
+	ctx := context.Background()
+	c := newMountUpdateClient(map[string]string{
+		"project": "/manual", "/home/ubuntu/project": "/other", "/data": "/old",
+	})
+	r := &instanceResource{client: c, versions: zoneVersions}
+	state := instanceResourceModel{Name: types.StringValue("vm"), Mounts: []mountConfigModel{
+		{HostPath: types.StringValue("/old"), InstancePath: types.StringValue("/data")},
+	}}
+	desired := []mountConfigModel{{HostPath: types.StringValue("/new"), InstancePath: types.StringValue("/data")}}
+	if err := r.applyMountChanges(ctx, ctx, &state, desired); err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(c.calls, []string{"unmount vm:/data", "mount /new vm:/data"}) ||
+		c.attached["project"] != "/manual" || c.attached["/home/ubuntu/project"] != "/other" || c.attached["/data"] != "/new" {
+		t.Fatalf("wrong mounts after update: %v, %v", c.calls, c.attached)
+	}
+
+	// A newly requested target matters even before it enters state.
+	desired = append(desired, mountConfigModel{HostPath: types.StringValue("/manual"), InstancePath: types.StringValue("project")})
+	if err := r.applyMountChanges(ctx, ctx, &state, desired); err == nil || !strings.Contains(err.Error(), "cannot distinguish") ||
+		len(c.calls) != 2 || len(state.Mounts) != 1 {
+		t.Fatalf("expected ambiguity for new target: %v, %v, %v", c.calls, state.Mounts, err)
+	}
+}

@@ -141,6 +141,8 @@ The default local daemon can report a symlinked mount source by its resolved pat
 
 When the mount configuration changes, the provider checks all configured targets and restores any missing mounts. A retry skips removals that already succeeded and reuses matching mounts. If a target belongs to another source, the update stops and leaves that mount intact. Other mounts, including the primary instance's automatic home mount, stay in place. The provider refuses to unmount a path containing a colon because the CLI can interpret it as a request to unmount every directory on the VM.
 
+If an upgrade leaves multiple daemon entries for the same target, resolve the ambiguity before managing that target. Duplicate entries for unrelated mounts do not block changes.
+
 Multipass hides saved mount definitions while `local.privileged-mounts` is disabled. If the mount list is empty and the provider cannot confirm that mounts are enabled, mount changes stop and Terraform retains the recorded mounts.
 
 After a mount or unmount command fails during an update, the provider allows up to 30 additional seconds to check the result, subject to request cancellation. It records confirmed changes so you can retry or revert the configuration. The original error is still reported.

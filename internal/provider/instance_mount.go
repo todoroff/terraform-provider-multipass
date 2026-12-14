@@ -63,7 +63,8 @@ func (r *instanceResource) recoverLaunchMounts(ctx context.Context, state *insta
 	return r.applyMountChanges(ctx, ctx, state, requested)
 }
 
-func (r *instanceResource) inspectMounts(ctx context.Context, name string) (map[string]models.Mount, error) {
+func (r *instanceResource) inspectMounts(ctx context.Context, state *instanceResourceModel, desired []mountConfigModel) (map[string]models.Mount, error) {
+	name := state.Name.ValueString()
 	instance, err := r.client.GetInstance(ctx, name)
 	if err != nil {
 		return nil, fmt.Errorf("inspecting mounts on %q: %w", name, err)
@@ -78,9 +79,20 @@ func (r *instanceResource) inspectMounts(ctx context.Context, name string) (map[
 			return nil, fmt.Errorf("cannot verify mounts on %q while local.privileged-mounts is disabled", name)
 		}
 	}
-	attached := make(map[string]models.Mount, len(instance.Mounts))
+	// Legacy and absolute keys for the same target can coexist after an
+	// upgrade. Only an ambiguity affecting a managed target blocks the change.
+	managed := make(map[string]bool, len(state.Mounts)+len(desired))
+	for _, configs := range [][]mountConfigModel{state.Mounts, desired} {
+		for _, config := range configs {
+			managed[r.mountTarget(config.InstancePath.ValueString())] = true
+		}
+	}
+	attached := make(map[string]models.Mount, len(managed))
 	for _, mount := range instance.Mounts {
 		target := r.mountTarget(mount.InstancePath)
+		if !managed[target] {
+			continue
+		}
 		if previous, ok := attached[target]; ok {
 			return nil, fmt.Errorf("cannot distinguish mount targets %q and %q reported by %q", previous.InstancePath, mount.InstancePath, name)
 		}
@@ -104,7 +116,11 @@ func (r *instanceResource) reconcileMountFailure(requestCtx context.Context, sta
 	}
 	ctx, cancel := context.WithTimeout(requestCtx, 30*time.Second)
 	defer cancel()
-	attached, err := r.inspectMounts(ctx, state.Name.ValueString())
+	var desired []mountConfigModel
+	if addition != nil {
+		desired = []mountConfigModel{*addition}
+	}
+	attached, err := r.inspectMounts(ctx, state, desired)
 	if err != nil {
 		return fmt.Errorf("%w (could not confirm mount changes: %v)", cause, err)
 	}
@@ -123,7 +139,7 @@ func (r *instanceResource) applyMountChanges(requestCtx, ctx context.Context, st
 		return nil
 	}
 	name := state.Name.ValueString()
-	attached, err := r.inspectMounts(ctx, name)
+	attached, err := r.inspectMounts(ctx, state, desired)
 	if err != nil {
 		return err
 	}
