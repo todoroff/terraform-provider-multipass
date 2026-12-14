@@ -362,6 +362,44 @@ func TestRemoteMountSourceIsCaseSensitive(t *testing.T) {
 	}
 }
 
+func TestLocalMountSourceCaseUsesFilesystemIdentity(t *testing.T) {
+	for _, tc := range []struct{ name, old, next string }{
+		{"case only", "App", "app"},
+		// Unicode case folding equates K and the Kelvin sign even on
+		// filesystems that allow separate directories with these names.
+		{"Unicode fold", "K", "\u212a"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			old, next := filepath.Join(dir, tc.old), filepath.Join(dir, tc.next)
+			if err := os.Mkdir(old, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			wantSource := next
+			wantCalls := []string{"unmount vm:/work", "mount " + next + " vm:/work"}
+			if err := os.Mkdir(next, 0o700); os.IsExist(err) {
+				// Both spellings refer to the same directory on this volume.
+				wantSource, wantCalls = old, nil
+			} else if err != nil {
+				t.Fatal(err)
+			}
+
+			ctx := context.Background()
+			c := newMountUpdateClient(map[string]string{"/work": old})
+			r := &instanceResource{client: c}
+			mount := mountConfigModel{HostPath: types.StringValue(old), InstancePath: types.StringValue("/work")}
+			state := instanceResourceModel{Name: types.StringValue("vm"), Mounts: []mountConfigModel{mount}}
+			mount.HostPath = types.StringValue(next)
+			if err := r.applyMountChanges(ctx, ctx, &state, []mountConfigModel{mount}); err != nil {
+				t.Fatal(err)
+			}
+			if !reflect.DeepEqual(c.calls, wantCalls) || c.attached["/work"] != wantSource || len(state.Mounts) != 1 || state.Mounts[0] != mount {
+				t.Fatalf("calls=%v attached=%v state=%v", c.calls, c.attached, state.Mounts)
+			}
+		})
+	}
+}
+
 func TestMountSourceSymlink(t *testing.T) {
 	dir := t.TempDir()
 	source := filepath.Join(dir, "source")

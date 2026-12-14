@@ -262,9 +262,11 @@ func (r *instanceResource) sameMountSourceAndMode(reported, configured models.Mo
 	if err != nil {
 		return false
 	}
-	if reportedPath == configuredPath || runtime.GOOS == "windows" && strings.EqualFold(reportedPath, configuredPath) {
+	if reportedPath == configuredPath {
 		return true
 	}
+	// Let the filesystem decide whether case variants and symlinks refer
+	// to the same source. Even on Windows, case sensitivity can vary by directory.
 	actual, err := os.Stat(reportedPath)
 	if err != nil {
 		return false
