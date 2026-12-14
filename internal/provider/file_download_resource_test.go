@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"runtime"
+	"strings"
 	"testing"
 	"time"
 
@@ -113,6 +114,77 @@ func TestFileDownloadDirectoryContents(t *testing.T) {
 			data, err := os.ReadFile(filepath.Join(dest, "app.log"))
 			if err != nil || string(data) != "log" {
 				t.Fatalf("wrong directory layout: %q %v", data, err)
+			}
+		})
+	}
+}
+
+func TestFileDownloadCleansGuestArchive(t *testing.T) {
+	for _, tc := range []struct {
+		name, interrupt string
+		cleanupFails    bool
+	}{
+		{"archive interrupted", "tar", false},
+		{"transfer interrupted", "transfer", false},
+		{"cleanup also failed", "transfer", true},
+		{"only cleanup failed", "", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			var archive string
+			cleanups := 0
+			r := &fileDownloadResource{client: &testClient{
+				exec: func(cmdCtx context.Context, instance string, args []string) error {
+					if args[0] == "tar" {
+						archive = args[4]
+						if tc.interrupt == "tar" {
+							cancel()
+						}
+						return cmdCtx.Err()
+					}
+					if instance != "vm" || archive == "" || !reflect.DeepEqual(args, []string{"rm", "-f", archive}) {
+						t.Fatalf("unexpected cleanup: %s %v", instance, args)
+					}
+					cleanups++
+					deadline, ok := cmdCtx.Deadline()
+					if cmdCtx.Err() != nil || !ok || time.Until(deadline) > 30*time.Second {
+						t.Errorf("cleanup must have its own bounded context: %v, %v", cmdCtx.Err(), deadline)
+					}
+					if tc.cleanupFails {
+						return fmt.Errorf("guest unavailable")
+					}
+					return nil
+				},
+				transferCapture: func(transferCtx context.Context, opts multipasscli.TransferOptions) ([]byte, error) {
+					if tc.interrupt == "tar" || !reflect.DeepEqual(opts.Sources, []string{"vm:" + archive}) {
+						t.Fatalf("unexpected archive transfer: %v", opts)
+					}
+					if tc.interrupt == "transfer" {
+						cancel()
+						return nil, transferCtx.Err()
+					}
+					return []byte("payload"), nil
+				},
+			}}
+			model := fileDownloadResourceModel{Instance: types.StringValue("vm"), Source: types.StringValue("logs")}
+			data, d := r.fetchDirectoryTar(ctx, &model)
+			if cleanups != 1 {
+				t.Fatalf("got %d cleanup attempts, want 1", cleanups)
+			}
+			if tc.interrupt != "" {
+				if d.ErrorsCount() != 1 || d.Errors()[0].Detail() != context.Canceled.Error() {
+					t.Fatalf("missing original error: %v", d)
+				}
+			} else if d.HasError() || string(data) != "payload" {
+				t.Fatalf("successful download lost: %q, %v", data, d)
+			}
+			if tc.cleanupFails {
+				if d.WarningsCount() != 1 || !strings.Contains(d.Warnings()[0].Detail(), archive) || !strings.Contains(d.Warnings()[0].Detail(), "guest unavailable") {
+					t.Fatalf("expected cleanup warning with archive path and cause: %v", d)
+				}
+			} else if d.WarningsCount() != 0 {
+				t.Fatalf("unexpected cleanup warning: %v", d)
 			}
 		})
 	}
