@@ -19,10 +19,11 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/types"
 	"github.com/hashicorp/terraform-plugin-go/tfprotov6"
 	"github.com/hashicorp/terraform-plugin-go/tftypes"
+	"github.com/todoroff/terraform-provider-multipass/internal/models"
 	"github.com/todoroff/terraform-provider-multipass/internal/multipasscli"
 )
 
-func TestFileDownloadOwnsOnlyDownloadedFile(t *testing.T) {
+func TestFileDownloadRetainsOwnershipAfterSourceDisappears(t *testing.T) {
 	for _, legacy := range []bool{false, true} {
 		t.Run(map[bool]string{false: "new_state", true: "legacy_state"}[legacy], func(t *testing.T) {
 			ctx := context.Background()
@@ -36,6 +37,10 @@ func TestFileDownloadOwnsOnlyDownloadedFile(t *testing.T) {
 			}
 			r := &fileDownloadResource{hostOS: "windows", commandTimeout: time.Second, client: &testClient{
 				transferCapture: func(context.Context, multipasscli.TransferOptions) ([]byte, error) { return []byte("log data"), nil },
+				getInstance: func(context.Context, string) (*models.Instance, error) {
+					t.Error("refresh must not depend on the source VM")
+					return nil, multipasscli.ErrNotFound
+				},
 			}}
 			s := resourceSchema(r)
 			values := map[string]any{"instance": "vm", "source": "/var/log/cloud-init.log", "destination": dest, "recursive": false, "create_parents": true, "overwrite": true}
@@ -53,8 +58,13 @@ func TestFileDownloadOwnsOnlyDownloadedFile(t *testing.T) {
 				values["id"] = "vm:/var/log/cloud-init.log->" + dest
 				state.Raw = resourceValue(s, values)
 			}
-			deleted := resource.DeleteResponse{State: state}
-			r.Delete(ctx, resource.DeleteRequest{State: state}, &deleted)
+			read := resource.ReadResponse{State: state}
+			r.Read(ctx, resource.ReadRequest{State: state}, &read)
+			if read.Diagnostics.HasError() || read.State.Raw.IsNull() {
+				t.Fatalf("lost ownership while the download exists: %v", read.Diagnostics)
+			}
+			deleted := resource.DeleteResponse{State: read.State}
+			r.Delete(ctx, resource.DeleteRequest{State: read.State}, &deleted)
 			if deleted.Diagnostics.HasError() {
 				t.Fatal(deleted.Diagnostics)
 			}

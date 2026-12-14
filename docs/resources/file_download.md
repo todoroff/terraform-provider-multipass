@@ -54,6 +54,7 @@ resource "multipass_file_download" "logs" {
 
 ## Behavior & Notes
 
+* Refresh checks the local download. If the source instance disappears, Terraform still tracks the downloaded file or directory and can remove it on destroy. If the local download disappears, the next apply downloads it again.
 * Destroying a file download removes only the downloaded file, including when `destination` is an existing directory. Other files in that directory are preserved. A recursive download owns and removes its destination directory.
 * Downloads run during `create`/`update`. To rerun without a configuration change, adjust `triggers`, taint the resource, or use `terraform apply -replace=multipass_file_download.example`.
 

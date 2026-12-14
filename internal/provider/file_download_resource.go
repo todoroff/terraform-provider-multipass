@@ -4,7 +4,6 @@ import (
 	"archive/tar"
 	"bytes"
 	"context"
-	"errors"
 	"fmt"
 	"io"
 	"io/fs"
@@ -200,15 +199,7 @@ func (r *fileDownloadResource) Read(ctx context.Context, req resource.ReadReques
 		return
 	}
 
-	if _, err := r.client.GetInstance(ctx, state.Instance.ValueString()); err != nil {
-		if errors.Is(err, multipasscli.ErrNotFound) {
-			resp.State.RemoveResource(ctx)
-			return
-		}
-		resp.Diagnostics.AddError("Failed to verify instance", err.Error())
-		return
-	}
-
+	// The local download remains managed even if its source VM has gone away.
 	dest, err := downloadedPath(&state)
 	if err != nil {
 		resp.Diagnostics.AddError("Invalid destination", err.Error())
