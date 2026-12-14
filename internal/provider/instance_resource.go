@@ -136,6 +136,7 @@ func (r *instanceResource) Schema(ctx context.Context, _ resource.SchemaRequest,
 			"cloud_init": schema.StringAttribute{
 				Optional:            true,
 				Sensitive:           true,
+				Validators:          []validator.String{stringvalidator.ConflictsWith(path.MatchRoot("cloud_init_file"))},
 				Description:         "Inline cloud-init YAML applied at launch. Mutually exclusive with `cloud_init_file`. Forces recreation.",
 				MarkdownDescription: "Inline cloud-init YAML applied at launch. Mutually exclusive with `cloud_init_file`. Forces recreation.",
 				PlanModifiers: []planmodifier.String{

@@ -19,6 +19,35 @@ import (
 	"github.com/todoroff/terraform-provider-multipass/internal/multipasscli"
 )
 
+func validateInstanceConfig(t *testing.T, values map[string]any, wantError bool) {
+	t.Helper()
+	s := resourceSchema(NewInstanceResource())
+	values["name"] = "vm"
+	values["networks"] = []tftypes.Value{}
+	values["mounts"] = []tftypes.Value{}
+	server := providerserver.NewProtocol6(New("test")())()
+	resp, err := server.ValidateResourceConfig(context.Background(), &tfprotov6.ValidateResourceConfigRequest{
+		TypeName: "multipass_instance", Config: dynamicValue(t, resourceValue(s, values)),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	hasError := false
+	for _, diagnostic := range resp.Diagnostics {
+		hasError = hasError || diagnostic.Severity == tfprotov6.DiagnosticSeverityError
+	}
+	if hasError != wantError {
+		t.Fatalf("config %v: expected error=%t, diagnostics: %v", values, wantError, resp.Diagnostics)
+	}
+}
+
+func TestCloudInitConflictRejectedDuringConfigValidation(t *testing.T) {
+	validateInstanceConfig(t, map[string]any{"cloud_init_file": "init.yaml", "cloud_init": "#cloud-config"}, true)
+	validateInstanceConfig(t, map[string]any{"cloud_init_file": "init.yaml"}, false)
+	validateInstanceConfig(t, map[string]any{"cloud_init": "#cloud-config"}, false)
+	validateInstanceConfig(t, map[string]any{"cloud_init_file": "init.yaml", "cloud_init": tftypes.UnknownValue}, false)
+}
+
 func TestInstanceRejectsReadOnlyMountConfig(t *testing.T) {
 	ctx := context.Background()
 	s := resourceSchema(NewInstanceResource())

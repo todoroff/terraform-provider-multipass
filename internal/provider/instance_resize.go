@@ -66,6 +66,13 @@ func (r *instanceResource) ModifyPlan(ctx context.Context, req resource.ModifyPl
 	if resp.Diagnostics.HasError() {
 		return
 	}
+	// ConflictsWith defers unknown values. With a VM already in state, we
+	// must resolve a possible conflict before allowing replacement.
+	if !config.CloudInit.IsNull() && !config.CloudInitFile.IsNull() {
+		resp.Diagnostics.AddAttributeError(path.Root("cloud_init"), "Conflicting cloud-init configuration",
+			"Only one of cloud_init and cloud_init_file can be set. Omit one or ensure it is known to be null before replacing the instance.")
+		return
+	}
 	var changes path.Paths
 	// Unconfigured values are adopted from the daemon, including legacy null
 	// state. They must not trigger replacement when first discovered.

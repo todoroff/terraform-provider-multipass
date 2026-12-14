@@ -50,6 +50,10 @@ func TestResizePlanning(t *testing.T) {
 		{name: "image still replaces", changes: map[string]any{"image": "24.04"}, replace: true},
 		{name: "cloud init still replaces", changes: map[string]any{"cloud_init": "#cloud-config"}, replace: true},
 		{name: "cloud init file still replaces", changes: map[string]any{"cloud_init_file": "cloud.yaml"}, replace: true},
+		{name: "one computed cloud init input", changes: map[string]any{"cloud_init": tftypes.UnknownValue}, replace: true},
+		// The attribute modifier requests replacement, then resource planning must reject it.
+		{name: "unknown inline conflict", changes: map[string]any{"cloud_init_file": "cloud.yaml", "cloud_init": tftypes.UnknownValue}, priorChanges: map[string]any{"cloud_init_file": "cloud.yaml"}, replace: true, errorExpected: true},
+		{name: "unknown file conflict", changes: map[string]any{"cloud_init": "#cloud-config", "cloud_init_file": tftypes.UnknownValue}, priorChanges: map[string]any{"cloud_init": "#cloud-config"}, replace: true, errorExpected: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := context.Background()
