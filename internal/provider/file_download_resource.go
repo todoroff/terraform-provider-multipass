@@ -232,7 +232,7 @@ func (r *fileDownloadResource) Read(ctx context.Context, req resource.ReadReques
 		resp.Diagnostics.AddError("Invalid destination", err.Error())
 		return
 	}
-	if _, err := os.Stat(dest); os.IsNotExist(err) {
+	if err := checkDownloadType(dest, state.Recursive.ValueBool()); os.IsNotExist(err) {
 		resp.Diagnostics.AddWarning("Destination missing", "Local destination is missing; resource will be recreated on next apply.")
 		resp.State.RemoveResource(ctx)
 		return
@@ -270,7 +270,7 @@ func (r *fileDownloadResource) Update(ctx context.Context, req resource.UpdateRe
 			resp.Diagnostics.AddError("Invalid destination", err.Error())
 			return
 		}
-		if _, err := os.Stat(dest); os.IsNotExist(err) {
+		if err := checkDownloadType(dest, state.Recursive.ValueBool()); os.IsNotExist(err) {
 			resp.Diagnostics.AddError("Protected download missing", fmt.Sprintf("The local download at %q is missing. Run Terraform plan again to schedule a fresh download.", dest))
 			return
 		} else if err != nil {
@@ -341,6 +341,23 @@ func downloadedPath(model *fileDownloadResourceModel) (string, error) {
 		}
 	}
 	return dest, nil
+}
+
+// A replacement at the recorded path cannot inherit the download's hash if
+// its type differs. Let the caller handle a genuinely missing path separately.
+func checkDownloadType(dest string, recursive bool) error {
+	info, err := os.Stat(dest)
+	if err != nil {
+		return err
+	}
+	if recursive && info.IsDir() || !recursive && info.Mode().IsRegular() {
+		return nil
+	}
+	expected := "a regular file"
+	if recursive {
+		expected = "a directory"
+	}
+	return fmt.Errorf("the local download at %q changed type. Expected %s. Restore the original download or move the replacement aside and run Terraform plan again", dest, expected)
 }
 
 func (r *fileDownloadResource) ImportState(ctx context.Context, req resource.ImportStateRequest, resp *resource.ImportStateResponse) {

@@ -267,7 +267,8 @@ func TestFileDownloadProtectExistingPayload(t *testing.T) {
 	}{
 		{"protect file", false, false},
 		{"protect directory", true, false},
-		{"change options while protected", false, true},
+		{"change options for protected file", false, true},
+		{"change options for protected directory", true, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := context.Background()
@@ -332,11 +333,11 @@ func TestFileDownloadProtectExistingPayload(t *testing.T) {
 				t.Fatalf("download changed: %q %v", data, err)
 			}
 
+			// For a single file the configured destination directory still exists.
+			if err := os.Rename(owned, filepath.Join(t.TempDir(), "moved")); err != nil {
+				t.Fatal(err)
+			}
 			t.Run("missing after planning", func(t *testing.T) {
-				// For a single file the configured destination directory still exists.
-				if err := os.Rename(owned, filepath.Join(t.TempDir(), "moved")); err != nil {
-					t.Fatal(err)
-				}
 				missing := resource.UpdateResponse{State: req.State}
 				r.Update(ctx, req, &missing)
 				if !missing.Diagnostics.HasError() || !strings.Contains(missing.Diagnostics.Errors()[0].Detail(), "plan") || !missing.State.Raw.Equal(prior) {
@@ -346,6 +347,31 @@ func TestFileDownloadProtectExistingPayload(t *testing.T) {
 				r.Read(ctx, resource.ReadRequest{State: missing.State}, &read)
 				if read.Diagnostics.HasError() || !read.State.Raw.IsNull() {
 					t.Fatalf("next refresh should allow recreation: %v %s", read.Diagnostics, read.State.Raw)
+				}
+			})
+			t.Run("type changed after planning", func(t *testing.T) {
+				replacement := owned
+				if !tc.recursive {
+					if err := os.Mkdir(owned, 0o700); err != nil {
+						t.Fatal(err)
+					}
+					replacement = filepath.Join(owned, "other")
+				}
+				if err := os.WriteFile(replacement, []byte("unrelated"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				changed := resource.UpdateResponse{State: req.State}
+				r.Update(ctx, req, &changed)
+				if !changed.Diagnostics.HasError() || !strings.Contains(changed.Diagnostics.Errors()[0].Detail(), "changed type") || !changed.State.Raw.Equal(prior) {
+					t.Errorf("update should reject the replacement and keep prior state: %v", changed.Diagnostics)
+				}
+				read := resource.ReadResponse{State: req.State}
+				r.Read(ctx, resource.ReadRequest{State: req.State}, &read)
+				if !read.Diagnostics.HasError() || !strings.Contains(read.Diagnostics.Errors()[0].Detail(), "changed type") || !read.State.Raw.Equal(prior) {
+					t.Errorf("refresh should reject the replacement and keep prior state: %v", read.Diagnostics)
+				}
+				if data, err := os.ReadFile(replacement); err != nil || string(data) != "unrelated" {
+					t.Fatalf("replacement changed: %q %v", data, err)
 				}
 			})
 		})
