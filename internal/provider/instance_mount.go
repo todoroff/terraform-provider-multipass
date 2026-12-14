@@ -104,14 +104,17 @@ func (r *instanceResource) inspectMounts(ctx context.Context, state *instanceRes
 	}
 	// Legacy and absolute keys for the same target can coexist after an
 	// upgrade. Only an ambiguity affecting a managed target blocks the change.
-	const unknownVersion = "cannot resolve relative mount %q without a known Multipass daemon version. Check 'multipass version' and retry"
+	const unknownVersion = "cannot resolve mount target %q without a known Multipass daemon version. Check 'multipass version' and retry"
 	_, versionErr := version.NewVersion(r.versions.Daemon)
 	managed := make(map[string]bool, len(state.Mounts)+len(desired))
 	for _, configs := range [][]mountConfigModel{state.Mounts, desired} {
 		for _, config := range configs {
-			target := r.mountTarget(config.InstancePath.ValueString())
-			if versionErr != nil && !guestpath.IsAbs(target) {
-				return nil, fmt.Errorf(unknownVersion, target)
+			raw := config.InstancePath.ValueString()
+			target := r.mountTarget(raw)
+			// A backslash can change the target even for absolute paths.
+			// Check the original spelling, since cleaning can hide it.
+			if versionErr != nil && (!guestpath.IsAbs(target) || r.customServer && strings.Contains(raw, "\\")) {
+				return nil, fmt.Errorf(unknownVersion, raw)
 			}
 			managed[target] = true
 		}

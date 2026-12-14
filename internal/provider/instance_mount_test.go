@@ -247,18 +247,22 @@ func TestRemoteMountTargetUsesDaemonSeparators(t *testing.T) {
 	}
 }
 
-func TestMountUpdateRequiresVersionToResolveRelativeTargets(t *testing.T) {
+func TestMountUpdateRequiresVersionForAmbiguousTargets(t *testing.T) {
 	for _, tc := range []struct {
-		name, version, configured, reported string
+		name, version, configured, reported, retryVersion string
+		remote                                            bool
 	}{
-		{"missing daemon version", "", "project", "/home/ubuntu/project"},
-		{"invalid daemon version", "unknown", "project", "/home/ubuntu/project"},
-		{"legacy relative key", "", "/home/ubuntu/project", "project"},
+		{"missing daemon version", "", "project", "/home/ubuntu/project", "1.17.0", false},
+		{"invalid daemon version", "unknown", "project", "/home/ubuntu/project", "1.17.0", false},
+		{"legacy relative key", "", "/home/ubuntu/project", "project", "1.17.0", false},
+		{"remote Windows separators", "", "/work\\src", "/work/src", "1.17.0+win", true},
+		{"remote Windows parent", "unknown", "/work\\src/../dst", "/work/dst", "1.17.0+win", true},
+		{"remote POSIX backslash", "", "/work\\src", "/work\\src", "1.17.0", true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := context.Background()
 			c := newMountUpdateClient(map[string]string{tc.reported: "/host"})
-			r := &instanceResource{client: c, commandTimeout: time.Second, versions: models.VersionInfo{Client: "1.17.0", Daemon: tc.version}}
+			r := &instanceResource{client: c, commandTimeout: time.Second, customServer: tc.remote, versions: models.VersionInfo{Client: "1.17.0", Daemon: tc.version}}
 			s := resourceSchema(r)
 			typ := s.Type().TerraformType(ctx).(tftypes.Object).AttributeTypes["mounts"].(tftypes.List).ElementType
 			values := resizeValues()
@@ -271,7 +275,7 @@ func TestMountUpdateRequiresVersionToResolveRelativeTargets(t *testing.T) {
 				len(c.calls) != 0 || !resp.State.Raw.Equal(state.Raw) {
 				t.Fatalf("lost mount with unknown version: %v, %v, %s", c.calls, resp.Diagnostics, resp.State.Raw)
 			}
-			r.versions.Daemon = "1.17.0"
+			r.versions.Daemon = tc.retryVersion
 			retry := resource.UpdateResponse{State: resp.State}
 			r.Update(ctx, resource.UpdateRequest{State: resp.State, Plan: plan}, &retry)
 			if retry.Diagnostics.HasError() || !reflect.DeepEqual(c.calls, []string{"unmount vm:" + tc.reported}) {
