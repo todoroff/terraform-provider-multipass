@@ -14,7 +14,7 @@ import (
 
 func TestAliasCommand_noDir(t *testing.T) {
 	t.Parallel()
-	got := aliasCommand("ls -la", "")
+	got := AliasCommand("ls -la", "")
 	if got != "ls -la" {
 		t.Fatalf("expected unchanged command, got %q", got)
 	}
@@ -38,7 +38,7 @@ func TestAliasCommandLiteralDirectory(t *testing.T) {
 			if err := os.WriteFile(filepath.Join(dir, "sentinel"), []byte("literal directory"), 0600); err != nil {
 				t.Fatal(err)
 			}
-			out, err := exec.Command(shell, "--noprofile", "--norc", "-c", aliasCommand("cat 'sentinel'", filepath.ToSlash(dir))).CombinedOutput()
+			out, err := exec.Command(shell, "--noprofile", "--norc", "-c", AliasCommand("cat 'sentinel'", filepath.ToSlash(dir))).CombinedOutput()
 			if err != nil || string(out) != "literal directory" {
 				t.Fatalf("output=%q error=%v", out, err)
 			}

@@ -135,8 +135,9 @@ func zoneName(zone *models.Zone) string {
 }
 
 type findResponse struct {
-	Images     map[string]findEntry `json:"images"`
-	Blueprints map[string]findEntry `json:"blueprints (deprecated)"`
+	Images               map[string]findEntry `json:"images"`
+	Blueprints           map[string]findEntry `json:"blueprints"`
+	DeprecatedBlueprints map[string]findEntry `json:"blueprints (deprecated)"`
 }
 
 type findEntry struct {
@@ -147,31 +148,32 @@ type findEntry struct {
 	Version string   `json:"version"`
 }
 
-func (r findResponse) toModel() []models.Image {
-	out := make([]models.Image, 0, len(r.Images)+len(r.Blueprints))
-	for name, entry := range r.Images {
-		out = append(out, models.Image{
-			Name:        name,
-			Aliases:     entry.Aliases,
-			OS:          entry.OS,
-			Release:     entry.Release,
-			Remote:      entry.Remote,
-			Version:     entry.Version,
-			Description: entry.Release,
-			Kind:        models.ImageKindImage,
-		})
+func (entry findEntry) toModel(name string, kind models.ImageKind) models.Image {
+	return models.Image{
+		Name:        name,
+		Aliases:     entry.Aliases,
+		OS:          entry.OS,
+		Release:     entry.Release,
+		Remote:      entry.Remote,
+		Version:     entry.Version,
+		Description: entry.Release,
+		Kind:        kind,
 	}
+}
+
+func (r findResponse) toModel() []models.Image {
+	out := make([]models.Image, 0, len(r.Images)+len(r.Blueprints)+len(r.DeprecatedBlueprints))
+	for name, entry := range r.Images {
+		out = append(out, entry.toModel(name, models.ImageKindImage))
+	}
+	// Multipass renamed the blueprint key in 1.16 and removed it in 1.17.
 	for name, entry := range r.Blueprints {
-		out = append(out, models.Image{
-			Name:        name,
-			Aliases:     entry.Aliases,
-			OS:          entry.OS,
-			Release:     entry.Release,
-			Remote:      entry.Remote,
-			Version:     entry.Version,
-			Description: entry.Release,
-			Kind:        models.ImageKindBlueprint,
-		})
+		if _, exists := r.DeprecatedBlueprints[name]; !exists {
+			out = append(out, entry.toModel(name, models.ImageKindBlueprint))
+		}
+	}
+	for name, entry := range r.DeprecatedBlueprints {
+		out = append(out, entry.toModel(name, models.ImageKindBlueprint))
 	}
 	sort.Slice(out, func(i, j int) bool {
 		return out[i].Name < out[j].Name

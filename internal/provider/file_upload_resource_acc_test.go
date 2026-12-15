@@ -39,6 +39,28 @@ func TestAccFileUploadResource_content(t *testing.T) {
 	})
 }
 
+func TestAccFileUploadResource_stoppedInstance(t *testing.T) {
+	name := randomName()
+	const payload = "first apply after stop"
+	upload := testAccFileUploadConfig_content(name, payload)
+	resource.Test(t, resource.TestCase{
+		PreCheck:                 func() { testAccPreCheck(t) },
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		CheckDestroy:             testAccCheckInstanceDestroy,
+		Steps: []resource.TestStep{
+			{Config: testAccInstanceConfig_basic(name)},
+			{
+				PreConfig: func() { stopResizeAccVM(t, name) },
+				Config:    upload,
+				Check: func(*terraform.State) error {
+					return resizeAccClient(t).Exec(context.Background(), name, []string{"grep", "-Fx", payload, "/home/ubuntu/test.txt"})
+				},
+			},
+			{Config: upload, PlanOnly: true},
+		},
+	})
+}
+
 func TestAccFileUploadResource_computedContent(t *testing.T) {
 	instanceName := randomName()
 	resource.Test(t, resource.TestCase{

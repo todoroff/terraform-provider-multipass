@@ -11,7 +11,9 @@ The provider retains its Multipass CLI >= 1.13 baseline. Availability-zone confi
 
 Set `zone = "zone2"` on an instance to choose placement. Omission on creation lets Multipass choose an available zone. Refresh and import record the daemon's placement; older versions return a null zone. Removing `zone` from configuration retains placement. Changing its explicit value requires replacement and deletes the old VM and its data, regardless of `resize_policy`.
 
-Use [`multipass_zones`](../data-sources/zones.md) to inspect available zones and their subnets. The provider does not create zones or toggle them. An `Unavailable` VM remains managed, retains its last known allocations, and is not auto-recovered. Re-enable its zone before updating it. The instance data source returns null guest metrics while the zone is unavailable. Failed operations retain resource state.
+Use [`multipass_zones`](../data-sources/zones.md) to inspect available zones and their subnets. When planning a change with explicit placement, the provider checks the target zone against the selected daemon. A replacement requires a known, available target. Zone availability can still change after planning.
+
+The provider does not create zones or toggle them. An `Unavailable` VM remains managed, retains its last known allocations, and is not auto-recovered. Re-enable its zone before updating it. The instance data source returns null guest metrics while the zone is unavailable. Failed operations retain resource state.
 
 See the [availability-zone example](../../examples/availability-zones/main.tf). Zone availability is mutable: avoid filtering resource `for_each` keys by availability in outage experiments, because removing a key plans destruction. Use a fixed set of zone names for those experiments.
 

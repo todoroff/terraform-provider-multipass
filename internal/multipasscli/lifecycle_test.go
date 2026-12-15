@@ -68,6 +68,49 @@ func TestMain(m *testing.M) {
 	os.Exit(m.Run())
 }
 
+func TestGetPrimaryReadsClientSetting(t *testing.T) {
+	c, _ := recordingClient(t)
+	t.Setenv("MULTIPASS_TEST_RESPONSES", `{"get --raw client.primary-name":{"Stdout":"dev-vm\r\n"}}`)
+	if name, err := c.GetPrimary(context.Background()); err != nil || name != "dev-vm" {
+		t.Fatalf("primary=%q err=%v", name, err)
+	}
+}
+
+func TestMountsEnabled(t *testing.T) {
+	c, _ := recordingClient(t)
+	for _, tc := range []struct {
+		value            string
+		enabled, invalid bool
+	}{
+		{"true\r\n", true, false}, {"YES", true, false}, {"on", true, false}, {"1", true, false},
+		{"false", false, false}, {"No", false, false}, {"off", false, false}, {"0", false, false},
+		{"", false, true}, {"unknown", false, true},
+	} {
+		t.Setenv("MULTIPASS_TEST_RESPONSES", fmt.Sprintf(`{"get --raw local.privileged-mounts":{"Stdout":%q}}`, tc.value))
+		enabled, err := c.MountsEnabled(context.Background())
+		if enabled != tc.enabled || (err != nil) != tc.invalid {
+			t.Errorf("%q: enabled=%t err=%v", tc.value, enabled, err)
+		}
+	}
+}
+
+func TestUnmountRequiresSpecificTarget(t *testing.T) {
+	c, logPath := recordingClient(t)
+	if err := c.Unmount(context.Background(), "vm", models.Mount{}); err == nil {
+		t.Fatal("unscoped unmount accepted")
+	}
+	if err := c.Unmount(context.Background(), "vm", models.Mount{InstancePath: "/work:ro"}); err == nil {
+		t.Fatal("ambiguous unmount accepted")
+	}
+	if err := c.Unmount(context.Background(), "vm", models.Mount{InstancePath: "/work dir"}); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(logPath)
+	if err != nil || strings.TrimSpace(string(data)) != `["umount","vm:/work dir"]` {
+		t.Fatalf("unexpected commands: %s (%v)", data, err)
+	}
+}
+
 func TestReadOnlyMountRejectedBeforeCLI(t *testing.T) {
 	for _, operation := range []string{"launch", "mount"} {
 		t.Run(operation, func(t *testing.T) {
@@ -131,6 +174,24 @@ func TestDeleteInstanceScopesPurge(t *testing.T) {
 	}
 }
 
+func TestLaunchSubsecondDeadlineUsesValidTimeout(t *testing.T) {
+	c, logPath := recordingClient(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 900*time.Millisecond)
+	defer cancel()
+	err := c.LaunchInstance(ctx, models.LaunchOptions{Name: "vm"})
+	// The deadline can interrupt a slow subprocess after it recorded its arguments.
+	if err != nil && !errors.Is(err, ErrTimeout) {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(logPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(data), `"--timeout","1"`) {
+		t.Fatalf("invalid CLI timeout: %s", data)
+	}
+}
+
 func TestLaunchNameCollision(t *testing.T) {
 	for _, tc := range []struct {
 		stderr    string
@@ -153,6 +214,34 @@ func TestLaunchNameCollision(t *testing.T) {
 			t.Setenv("MULTIPASS_TEST_RESPONSES", string(response))
 			if err := c.LaunchInstance(context.Background(), models.LaunchOptions{Name: "vm"}); err == nil || errors.Is(err, ErrAlreadyExists) != tc.collision {
 				t.Fatalf("collision=%v; error=%v", tc.collision, err)
+			}
+		})
+	}
+}
+
+func TestLaunchTimeoutClassification(t *testing.T) {
+	for _, tc := range []struct {
+		stderr string
+		want   error
+	}{
+		{`launch failed: instance "timeout-test" already exists`, ErrAlreadyExists},
+		{hyperVWarning + `launch failed: instance "timeout-test" is being prepared`, ErrAlreadyExists},
+		{"Timed out waiting for instance launch.", ErrTimeout},
+		{hyperVWarning + "Timed out waiting for instance launch.", ErrTimeout},
+		{"Invalid timeout value", nil},
+		{"launch failed: cannot read timeout-test.yaml", nil},
+	} {
+		t.Run(tc.stderr, func(t *testing.T) {
+			c, _ := recordingClient(t)
+			response, err := json.Marshal(map[string]any{"launch --name timeout-test --timeout 5": map[string]any{"Stderr": tc.stderr, "ExitCode": 1}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("MULTIPASS_TEST_RESPONSES", string(response))
+			err = c.LaunchInstance(context.Background(), models.LaunchOptions{Name: "timeout-test"})
+			var cliErr *CLIError
+			if !errors.As(err, &cliErr) || errors.Is(err, ErrTimeout) != (tc.want == ErrTimeout) || errors.Is(err, ErrAlreadyExists) != (tc.want == ErrAlreadyExists) {
+				t.Fatalf("want %v, got %v", tc.want, err)
 			}
 		})
 	}

@@ -54,10 +54,16 @@ resource "multipass_file_download" "logs" {
 
 ## Behavior & Notes
 
+* Refresh checks the local download. If the source instance disappears, Terraform still tracks the downloaded file or directory and can remove it on destroy. If the local download disappears, the next apply downloads it again.
 * Destroying a file download removes only the downloaded file, including when `destination` is an existing directory. Other files in that directory are preserved. A recursive download owns and removes its destination directory.
-* Downloads run during `create`/`update`. To rerun without a configuration change, adjust `triggers`, taint the resource, or use `terraform apply -replace=multipass_file_download.example`.
+* Setting `overwrite = false` on an existing download preserves its contents, hash and resolved path. With overwrite disabled, changes to `create_parents` or `timeouts` also leave the payload in place. Switching back to `overwrite = true` downloads the payload again.
+* If a protected download disappears between planning and applying an update, the update stops. Run a fresh plan to schedule a new download.
+* If a file replaces a downloaded directory or a directory replaces a downloaded file, refresh and protected updates stop and preserve the replacement. Restore the original download or move the replacement aside and run a fresh plan.
+* Changing `triggers` replaces the resource, even with overwrite disabled. To force a fresh download without changing configuration, use `terraform apply -replace=multipass_file_download.example`.
 
 On Linux/macOS, downloads stage under the Terraform user's home directory so the Multipass CLI and provider share the same path, including with Snap confinement. Staging is removed after the transfer; allow space for the downloaded payload there.
+
+On Windows, recursive downloads create a temporary archive in the guest. The provider allows up to 30 additional seconds to clean it up, even after cancellation. If the archive command never started, the provider skips cleanup to avoid starting a stopped VM. A warning identifies the guest and archive path if cleanup fails.
 
 Recursive destinations must be dedicated output directories. The provider refuses filesystem roots, the working/home directory and their ancestors (including symlink equivalents), and directories named as or containing Git or Terraform configuration/state markers (including `.git` and `.terraform`). Protected destination names are rejected even when the directory does not yet exist. Downloaded directories are checked before installation too: payloads containing these markers at any depth are rejected, preserving any previous download. These checks also apply to destroy and older state; an unsafe destination is retained with an error. Move valuable files out and correct the resource configuration before retrying.
 

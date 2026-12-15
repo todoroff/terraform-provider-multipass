@@ -151,7 +151,7 @@ func testAccReadOnlyExec(ctx context.Context, c multipasscli.Client, name string
 		err := c.Exec(ctx, name, command)
 		var cliErr *multipasscli.CLIError
 		var exitErr *exec.ExitError
-		timeout := errors.As(err, &cliErr) && errors.As(err, &exitErr) && exitErr.ExitCode() == 255 && strings.HasPrefix(cliErr.Stderr, "exec failed: ssh connection failed: 'Timeout connecting to ")
+		timeout := errors.As(err, &cliErr) && errors.As(err, &exitErr) && exitErr.ExitCode() == 255 && strings.HasPrefix(cliErr.Diagnostic(), "exec failed: ssh connection failed: 'Timeout connecting to ")
 		if !timeout && !isCloudInitSSHDisconnect(err) {
 			return err
 		}

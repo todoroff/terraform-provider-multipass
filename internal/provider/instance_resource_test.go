@@ -8,6 +8,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/hashicorp/terraform-plugin-framework/providerserver"
@@ -18,6 +19,35 @@ import (
 	"github.com/todoroff/terraform-provider-multipass/internal/models"
 	"github.com/todoroff/terraform-provider-multipass/internal/multipasscli"
 )
+
+func validateInstanceConfig(t *testing.T, values map[string]any, wantError bool) {
+	t.Helper()
+	s := resourceSchema(NewInstanceResource())
+	values["name"] = "vm"
+	values["networks"] = []tftypes.Value{}
+	values["mounts"] = []tftypes.Value{}
+	server := providerserver.NewProtocol6(New("test")())()
+	resp, err := server.ValidateResourceConfig(context.Background(), &tfprotov6.ValidateResourceConfigRequest{
+		TypeName: "multipass_instance", Config: dynamicValue(t, resourceValue(s, values)),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	hasError := false
+	for _, diagnostic := range resp.Diagnostics {
+		hasError = hasError || diagnostic.Severity == tfprotov6.DiagnosticSeverityError
+	}
+	if hasError != wantError {
+		t.Fatalf("config %v: expected error=%t, diagnostics: %v", values, wantError, resp.Diagnostics)
+	}
+}
+
+func TestCloudInitConflictRejectedDuringConfigValidation(t *testing.T) {
+	validateInstanceConfig(t, map[string]any{"cloud_init_file": "init.yaml", "cloud_init": "#cloud-config"}, true)
+	validateInstanceConfig(t, map[string]any{"cloud_init_file": "init.yaml"}, false)
+	validateInstanceConfig(t, map[string]any{"cloud_init": "#cloud-config"}, false)
+	validateInstanceConfig(t, map[string]any{"cloud_init_file": "init.yaml", "cloud_init": tftypes.UnknownValue}, false)
+}
 
 func TestInstanceRejectsReadOnlyMountConfig(t *testing.T) {
 	ctx := context.Background()
@@ -225,6 +255,172 @@ func TestEmptyInstanceNameRejectedBeforeLaunch(t *testing.T) {
 		if !resp.Diagnostics.HasError() {
 			t.Fatal("invalid name reached launch")
 		}
+	}
+}
+
+type primaryTestClient struct {
+	*testClient
+	current string
+	setErr  error
+	sets    int
+}
+
+func (c *primaryTestClient) SetPrimary(_ context.Context, name string) error {
+	c.sets++
+	if c.setErr == nil {
+		c.current = name
+	}
+	return c.setErr
+}
+
+func (c *primaryTestClient) GetPrimary(context.Context) (string, error) {
+	return c.current, nil
+}
+
+func TestPrimaryFailureRetainsVMWithoutClaimingSuccess(t *testing.T) {
+	ctx := context.Background()
+	c := &primaryTestClient{
+		testClient: &testClient{launchInstance: func(context.Context, models.LaunchOptions) error { return nil }},
+		setErr:     errors.New("setting rejected"),
+	}
+	r := &instanceResource{client: c, commandTimeout: time.Second}
+	s := resourceSchema(r)
+	values := map[string]any{"name": "vm", "primary": true, "networks": []tftypes.Value{}, "mounts": []tftypes.Value{}}
+	plan := tfsdk.Plan{Schema: s, Raw: resourceValue(s, values)}
+	resp := resource.CreateResponse{State: tfsdk.State{Schema: s}}
+	r.Create(ctx, resource.CreateRequest{Plan: plan}, &resp)
+	var got instanceResourceModel
+	if d := resp.State.Get(ctx, &got); d.HasError() {
+		t.Fatal(d)
+	}
+	if !resp.Diagnostics.HasError() || got.ID.ValueString() != "vm" || got.Primary.ValueBool() || c.sets != 1 {
+		t.Fatalf("state=%+v diagnostics=%v", got, resp.Diagnostics)
+	}
+	c.current = "vm"
+	resp = resource.CreateResponse{State: tfsdk.State{Schema: s}}
+	r.Create(ctx, resource.CreateRequest{Plan: plan}, &resp)
+	if resp.Diagnostics.HasError() || resp.State.Get(ctx, &got).HasError() || !got.Primary.ValueBool() {
+		t.Fatalf("failed to recognize effective setting: %+v, %v", got, resp.Diagnostics)
+	}
+}
+
+func TestPrimaryRefreshAllowsInPlaceRetry(t *testing.T) {
+	ctx := context.Background()
+	c := &primaryTestClient{testClient: newResizeFixture().client, current: "another-vm"}
+	r := &instanceResource{client: c, commandTimeout: time.Second}
+	s := resourceSchema(r)
+	values := resizeValues()
+	values["primary"] = true
+	plan := tfsdk.Plan{Schema: s, Raw: resourceValue(s, values)}
+	state := tfsdk.State{Schema: s, Raw: plan.Raw}
+	read := resource.ReadResponse{State: state}
+	r.Read(ctx, resource.ReadRequest{State: state}, &read)
+	var got instanceResourceModel
+	if read.Diagnostics.HasError() || read.State.Get(ctx, &got).HasError() || got.Primary.ValueBool() || c.sets != 0 {
+		t.Fatalf("refresh failed to detect primary drift: %+v, %v", got, read.Diagnostics)
+	}
+	update := resource.UpdateResponse{State: read.State}
+	r.Update(ctx, resource.UpdateRequest{State: read.State, Plan: plan}, &update)
+	if update.Diagnostics.HasError() || update.State.Get(ctx, &got).HasError() || !got.Primary.ValueBool() || c.current != "vm" || c.sets != 1 {
+		t.Fatalf("retry failed: %+v, %v", got, update.Diagnostics)
+	}
+}
+
+func TestListFallbackRetainsInfoOnlyMetadata(t *testing.T) {
+	ctx := context.Background()
+	f := newResizeFixture()
+	f.power = "Stopped"
+	getInfo := f.client.getInstance
+	f.client.getInstance = func(context.Context, string) (*models.Instance, error) {
+		return nil, errors.New("info unavailable")
+	}
+	r := &instanceResource{client: f.client, commandTimeout: time.Second}
+	s := resourceSchema(r)
+	values := resizeValues()
+	values["image_release"], values["snapshot_count"] = "24.04", 3
+	state := tfsdk.State{Schema: s, Raw: resourceValue(s, values)}
+	read := resource.ReadResponse{State: state}
+	r.Read(ctx, resource.ReadRequest{State: state}, &read)
+	if read.Diagnostics.HasError() {
+		t.Fatal(read.Diagnostics)
+	}
+	check := func(state tfsdk.State, release string, snapshots int64) {
+		t.Helper()
+		var got instanceResourceModel
+		if d := state.Get(ctx, &got); d.HasError() {
+			t.Fatal(d)
+		}
+		if got.State.ValueString() != "Stopped" || got.ImageRelease.IsUnknown() || got.ImageRelease.ValueString() != release ||
+			got.SnapshotCount.IsUnknown() || got.SnapshotCount.IsNull() || got.SnapshotCount.ValueInt64() != snapshots {
+			t.Fatalf("unexpected metadata: %+v", got)
+		}
+	}
+	check(read.State, "24.04", 3)
+	values["image_release"], values["snapshot_count"] = tftypes.UnknownValue, tftypes.UnknownValue
+	values["auto_recover"] = true
+	update := resource.UpdateResponse{State: read.State}
+	r.Update(ctx, resource.UpdateRequest{State: read.State, Plan: tfsdk.Plan{Schema: s, Raw: resourceValue(s, values)}}, &update)
+	if update.Diagnostics.HasError() {
+		t.Fatal(update.Diagnostics)
+	}
+	check(update.State, "24.04", 3)
+
+	// A full info response can legitimately report zero snapshots.
+	f.client.getInstance = getInfo
+	read = resource.ReadResponse{State: update.State}
+	r.Read(ctx, resource.ReadRequest{State: update.State}, &read)
+	if read.Diagnostics.HasError() {
+		t.Fatal(read.Diagnostics)
+	}
+	check(read.State, "", 0)
+}
+
+func TestLaunchRecoveryExpiryRetainsOnlyObservedInstances(t *testing.T) {
+	for _, status := range []string{"Starting", "Unavailable", "missing"} {
+		t.Run(status, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx := context.Background()
+				start := time.Now()
+				launched := false
+				r := &instanceResource{commandTimeout: time.Second, client: &testClient{
+					launchInstance: func(context.Context, models.LaunchOptions) error {
+						launched = true
+						return multipasscli.ErrTimeout
+					},
+					listInstances: func(context.Context, bool) ([]models.Instance, error) {
+						if !launched || status == "missing" {
+							return nil, nil
+						}
+						return []models.Instance{{Name: "vm", State: status, Zone: "zone2", LastUpdated: time.Now()}}, nil
+					},
+					getInstance: func(context.Context, string) (*models.Instance, error) {
+						t.Fatal("recovery exceeded its deadline with a new info request")
+						return nil, nil
+					},
+				}}
+				s := resourceSchema(r)
+				values := map[string]any{
+					"name": "vm", "primary": true, "wait_for_cloud_init": true, "zone": tftypes.UnknownValue,
+					"networks": []tftypes.Value{}, "mounts": []tftypes.Value{},
+				}
+				resp := resource.CreateResponse{State: tfsdk.State{Schema: s}}
+				r.Create(ctx, resource.CreateRequest{Plan: tfsdk.Plan{Schema: s, Raw: resourceValue(s, values)}}, &resp)
+				if !resp.Diagnostics.HasError() || time.Since(start) != 5*time.Minute {
+					t.Fatalf("recovery time=%s, diagnostics=%v", time.Since(start), resp.Diagnostics)
+				}
+				if status == "missing" {
+					if !resp.State.Raw.IsNull() {
+						t.Fatalf("tracked an unseen VM: %v", resp.State.Raw)
+					}
+					return
+				}
+				var got instanceResourceModel
+				if resp.State.Raw.IsNull() || resp.State.Get(ctx, &got).HasError() || got.ID.ValueString() != "vm" ||
+					got.State.ValueString() != status || got.Zone.ValueString() != "zone2" || got.CPUs.ValueInt64() != 1 || got.Primary.ValueBool() {
+					t.Fatalf("lost partially created VM: %+v, diagnostics=%v", got, resp.Diagnostics)
+				}
+			})
+		})
 	}
 }
 

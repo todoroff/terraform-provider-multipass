@@ -8,7 +8,6 @@ import (
 	guestpath "path"
 	"path/filepath"
 	"strings"
-
 	"time"
 
 	"github.com/hashicorp/terraform-plugin-framework-timeouts/resource/timeouts"
@@ -73,7 +72,7 @@ func (r *fileUploadResource) Schema(ctx context.Context, _ resource.SchemaReques
 		Attributes: map[string]schema.Attribute{
 			"resolved_destination": schema.StringAttribute{
 				Computed:      true,
-				Description:   "Exact remote path owned by this upload, including the child name when destination is a directory. Unset for legacy recursive uploads until a successful update records ownership.",
+				Description:   "Exact remote path owned by this upload, including the child name when destination is a directory. Unset while legacy ownership is unknown.",
 				PlanModifiers: []planmodifier.String{stringplanmodifier.UseNonNullStateForUnknown()},
 			},
 			"directory": schema.BoolAttribute{
@@ -178,31 +177,36 @@ func (r *fileUploadResource) ModifyPlan(ctx context.Context, req resource.Modify
 	if plan.Source.IsUnknown() || plan.Content.IsUnknown() || plan.Recursive.IsUnknown() {
 		// Upstream resources can supply file inputs during apply. Explicitly
 		// clear any hash copied from prior state by UseStateForUnknown.
-		resp.Diagnostics.Append(resp.Plan.SetAttribute(ctx, path.Root("content_hash"), types.StringUnknown())...)
-		return
+		plan.ContentHash = types.StringUnknown()
+	} else {
+		hashValue, diags := r.computeHash(&plan)
+		resp.Diagnostics.Append(diags...)
+		if resp.Diagnostics.HasError() {
+			return
+		}
+		plan.ContentHash = types.StringValue(hashValue)
 	}
 
-	if plan.Source.IsNull() && plan.Content.IsNull() {
-		resp.Diagnostics.AddError("Missing file inputs", "Provide either `source` or `content`.")
-		return
-	}
-
-	hashValue, diags := r.computeHash(&plan)
-	resp.Diagnostics.Append(diags...)
-	if resp.Diagnostics.HasError() {
-		return
-	}
-
-	plan.ContentHash = types.StringValue(hashValue)
 	if !req.State.Raw.IsNull() {
 		var state fileUploadResourceModel
 		resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
 		if resp.Diagnostics.HasError() {
 			return
 		}
-		if legacyRecursiveUpload(&state) && !plan.ContentHash.Equal(state.ContentHash) {
-			plan.ResolvedDestination = types.StringUnknown()
-			plan.Directory = types.BoolUnknown()
+		// A local edit can be the first change in the plan. The framework
+		// hasn't marked ownership deferred during refresh as unknown yet.
+		if !plan.ContentHash.Equal(state.ContentHash) || !req.Plan.Raw.Equal(req.State.Raw) {
+			// A skipped or deferred refresh can leave the guessed child in the plan.
+			if state.repairLegacyDirectoryImport() {
+				plan.ResolvedDestination, plan.Directory = state.ResolvedDestination, state.Directory
+			}
+			// Relative directories and imports acquire an absolute guest path.
+			if !hasStringValue(state.ResolvedDestination) || needsAbsoluteUploadPath(&state) {
+				plan.ResolvedDestination = types.StringUnknown()
+			}
+			if state.Directory.IsNull() {
+				plan.Directory = types.BoolUnknown()
+			}
 		}
 	}
 	resp.Diagnostics.Append(resp.Plan.Set(ctx, &plan)...)
@@ -234,7 +238,7 @@ func (r *fileUploadResource) Create(ctx context.Context, req resource.CreateRequ
 		return
 	}
 
-	resp.Diagnostics.Append(r.transferUpload(ctx, &plan)...)
+	resp.Diagnostics.Append(r.transferUpload(ctx, &plan, false)...)
 	if resp.Diagnostics.HasError() {
 		return
 	}
@@ -261,9 +265,22 @@ func (r *fileUploadResource) Read(ctx context.Context, req resource.ReadRequest,
 		return
 	}
 
-	if _, err := r.client.GetInstance(ctx, state.Instance.ValueString()); err != nil {
+	// Once the upload is missing, any new occupant is unowned. Keep the
+	// pending state so destroy can proceed and Update can check before writing.
+	if pendingUploadRestoration(&state) {
+		return
+	}
+
+	if importedUpload(&state) && ambiguousRelativeUpload(&state) {
+		resp.Diagnostics.AddWarning("Relative upload import is ambiguous", fmt.Sprintf("The old import of %q could refer to a mounted working directory or the guest home. Destroy will retain both locations. Inspect the guest and choose an absolute destination before updating an existing path.", state.Destination.ValueString()))
+		resp.Diagnostics.Append(resp.State.Set(ctx, &state)...)
+		return
+	}
+
+	instance, err := r.client.GetInstance(ctx, state.Instance.ValueString())
+	if err != nil {
 		if errors.Is(err, multipasscli.ErrNotFound) {
-			resp.State.RemoveResource(ctx)
+			recordMissingUpload(ctx, &state, resp)
 			return
 		}
 		resp.Diagnostics.AddError("Failed to verify instance", err.Error())
@@ -273,11 +290,77 @@ func (r *fileUploadResource) Read(ctx context.Context, req resource.ReadRequest,
 	if legacyRecursiveUpload(&state) {
 		upgradeLegacyUploadHash(&state)
 		resp.Diagnostics.AddWarning("Legacy upload ownership is unknown", "This upload remains usable without re-import. Until a successful update records its exact destination, destroying it retains the remote files because the old state cannot identify the owned directory safely.")
-	} else if err := r.resolveLegacyUpload(ctx, &state); err != nil {
-		resp.Diagnostics.AddError("Unknown upload ownership", err.Error())
-		return
+	} else if ambiguousRelativeUpload(&state) {
+		resp.Diagnostics.AddWarning("Relative upload directory is ambiguous", fmt.Sprintf("Older uploads could place %q in a mounted working directory or the guest home. Destroy will retain both locations. Check the guest and choose an absolute destination before updating an existing directory.", state.ResolvedDestination.ValueString()))
+	} else if !strings.EqualFold(instance.State, "Running") {
+		// Multipass exec can start an idle instance, even for a read-only check.
+		if !hasStringValue(state.ResolvedDestination) || state.Directory.IsNull() || state.Directory.IsUnknown() {
+			resp.Diagnostics.AddWarning("Upload ownership check deferred", fmt.Sprintf("Start instance %q and refresh again to verify which path belongs to this upload.", state.Instance.ValueString()))
+		}
+	} else {
+		unverified := unverifiedLegacyFile(&state)
+		if err := r.resolveLegacyUpload(ctx, &state); err != nil {
+			if errors.Is(err, errUnknownLegacyDestination) {
+				recordMissingUpload(ctx, &state, resp)
+				return
+			}
+			resp.Diagnostics.AddError("Unknown upload ownership", err.Error())
+			return
+		}
+		// The VM name and the configured destination can both survive replacement.
+		// Check the exact uploaded child, which may have disappeared independently.
+		dest := state.ResolvedDestination.ValueString()
+		kind, err := r.remotePathKind(ctx, state.Instance.ValueString(), dest)
+		if err != nil {
+			resp.Diagnostics.AddError("Failed to inspect owned path", fmt.Sprintf("Could not check %q on instance %q. %v", dest, state.Instance.ValueString(), err))
+			return
+		}
+		if unverified && kind != "missing" {
+			resp.Diagnostics.AddWarning("Legacy upload destination occupied", fmt.Sprintf("The path %q appeared after the original destination went missing. The upload cannot claim it. Inspect the guest and move the conflicting path aside or choose a new destination.", dest))
+			return
+		}
+		if kind == "missing" {
+			recordMissingUpload(ctx, &state, resp)
+			return
+		}
+		if state.Directory.ValueBool() != (kind == "directory") {
+			resp.Diagnostics.AddError("Destination type changed", fmt.Sprintf("The owned path %q is now a %s. Inspect the guest and restore the expected type or remove the conflicting path before retrying.", dest, kind))
+			return
+		}
 	}
 	resp.Diagnostics.Append(resp.State.Set(ctx, &state)...)
+}
+
+// Schedule an update at the exact recorded path, even if the VM itself is
+// being recreated. A fresh create could select a different child after a
+// source rename. An import has no payload to restore.
+func recordMissingUpload(ctx context.Context, state *fileUploadResourceModel, resp *resource.ReadResponse) {
+	if importedUpload(state) || legacyRecursiveUpload(state) {
+		resp.State.RemoveResource(ctx)
+		return
+	}
+	if !hasStringValue(state.ResolvedDestination) {
+		// Without the original destination (or VM), we cannot tell whether
+		// a pre-2.2 file transfer wrote to this path or a child of it.
+		resp.Diagnostics.AddWarning("Legacy upload destination is unknown", errUnknownLegacyDestination.Error())
+		state.Directory = types.BoolValue(false)
+	} else {
+		state.ContentHash = types.StringNull()
+	}
+	resp.Diagnostics.Append(resp.State.Set(ctx, state)...)
+}
+
+// A 2.1 file upload starts with neither field. Once we have seen its
+// destination disappear, remember the file type but leave the path unset.
+// A later refresh must not adopt a new occupant at either possible path.
+func unverifiedLegacyFile(state *fileUploadResourceModel) bool {
+	return !hasStringValue(state.ResolvedDestination) && state.Directory.Equal(types.BoolValue(false)) && !importedUpload(state)
+}
+
+// A cleared hash on a recorded upload reserves the path for restoration only.
+// Imports also lack a hash, but have no configured payload.
+func pendingUploadRestoration(state *fileUploadResourceModel) bool {
+	return state.ContentHash.IsNull() && hasStringValue(state.ResolvedDestination) && !importedUpload(state)
 }
 
 func (r *fileUploadResource) Update(ctx context.Context, req resource.UpdateRequest, resp *resource.UpdateResponse) {
@@ -286,8 +369,9 @@ func (r *fileUploadResource) Update(ctx context.Context, req resource.UpdateRequ
 		return
 	}
 
-	var plan fileUploadResourceModel
+	var plan, state fileUploadResourceModel
 	resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
+	resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
 	if resp.Diagnostics.HasError() {
 		return
 	}
@@ -306,7 +390,32 @@ func (r *fileUploadResource) Update(ctx context.Context, req resource.UpdateRequ
 		return
 	}
 
-	resp.Diagnostics.Append(r.transferUpload(ctx, &plan)...)
+	// A stopped guest can defer ownership discovery until apply. Resolve
+	// the previous payload before using any new source or inline content.
+	state.repairLegacyDirectoryImport()
+	requireMissing := pendingUploadRestoration(&state) || unverifiedLegacyFile(&state)
+	var err error
+	switch {
+	case ambiguousRelativeUpload(&state):
+		requireMissing = true
+		// Pre-2.2 imports stored only the exact path in destination.
+		if !hasStringValue(state.ResolvedDestination) {
+			state.ResolvedDestination = state.Destination
+		}
+		_, err = r.resolveUploadDestination(ctx, &state, "", false)
+	case !legacyRecursiveUpload(&state) && (!hasStringValue(state.ResolvedDestination) || state.Directory.IsNull()):
+		err = r.resolveLegacyUpload(ctx, &state)
+	}
+	if err != nil {
+		if errors.Is(err, errUnknownLegacyDestination) && !importedUpload(&state) {
+			// A deferred refresh may discover the loss for the first time here.
+			resp.Diagnostics.Append(resp.State.Set(ctx, &state)...)
+		}
+		resp.Diagnostics.AddError("Unknown upload ownership", err.Error())
+		return
+	}
+	plan.ResolvedDestination, plan.Directory = state.ResolvedDestination, state.Directory
+	resp.Diagnostics.Append(r.transferUpload(ctx, &plan, requireMissing)...)
 	if resp.Diagnostics.HasError() {
 		return
 	}
@@ -328,11 +437,21 @@ func (r *fileUploadResource) Delete(ctx context.Context, req resource.DeleteRequ
 	}
 
 	instance := state.Instance.ValueString()
-	if legacyRecursiveUpload(&state) {
-		resp.Diagnostics.AddWarning("Legacy upload files retained", fmt.Sprintf("Removed the upload from state without deleting remote files at %s:%s. The old state does not identify which directory belongs to this upload; inspect the guest before removing any retained files manually.", instance, state.Destination.ValueString()))
+	if (!hasStringValue(state.ResolvedDestination) && !importedUpload(&state)) || ambiguousRelativeUpload(&state) {
+		resp.Diagnostics.AddWarning("Legacy upload files retained", fmt.Sprintf("Removed the upload from state without deleting remote files at %s:%s. The old state does not identify which path belongs to this upload. Inspect the guest before removing any retained files manually.", instance, state.Destination.ValueString()))
+		return
+	}
+	if pendingUploadRestoration(&state) {
 		return
 	}
 	if err := r.resolveLegacyUpload(ctx, &state); err != nil {
+		if errors.Is(err, errUnknownLegacyDestination) && importedUpload(&state) {
+			// A deferred import whose exact path is gone has nothing to delete.
+			return
+		}
+		if r.uploadInstanceAbsent(ctx, instance) {
+			return
+		}
 		resp.Diagnostics.AddError("Unknown upload ownership", err.Error())
 		return
 	}
@@ -345,19 +464,24 @@ func (r *fileUploadResource) Delete(ctx context.Context, req resource.DeleteRequ
 	if state.Directory.ValueBool() {
 		flags = "-rf"
 	}
-	if err := r.client.Exec(ctx, instance, []string{"rm", flags, "--", dest}); err != nil {
-		// CLI error text can describe a missing command, not a missing VM.
-		if instances, listErr := r.client.ListInstances(ctx, true); listErr == nil {
-			found := false
-			for _, vm := range instances {
-				found = found || vm.Name == instance
-			}
-			if !found {
-				return
-			}
-		}
+	if err := r.client.Exec(ctx, instance, []string{"rm", flags, "--", dest}); err != nil && !r.uploadInstanceAbsent(ctx, instance) {
 		resp.Diagnostics.AddError("Failed to remove remote path", err.Error())
 	}
+}
+
+// A failed inspection or removal can mean a missing guest command. Only a
+// fresh daemon listing can confirm there's no instance left to clean up.
+func (r *fileUploadResource) uploadInstanceAbsent(ctx context.Context, instance string) bool {
+	instances, err := r.client.ListInstances(ctx, true)
+	if err != nil {
+		return false
+	}
+	for _, vm := range instances {
+		if vm.Name == instance {
+			return false
+		}
+	}
+	return true
 }
 
 func (r *fileUploadResource) ImportState(ctx context.Context, req resource.ImportStateRequest, resp *resource.ImportStateResponse) {
@@ -430,12 +554,47 @@ func (r *fileUploadResource) prepareLocalSource(model *fileUploadResourceModel) 
 	return "", nil, diags
 }
 
-func (r *fileUploadResource) remotePathKind(ctx context.Context, instance, dest string) (string, error) {
-	out, err := r.client.ExecCapture(ctx, instance, []string{"sh", "-c", `if [ -d "$1" ]; then printf directory; elif [ -e "$1" ] || [ -L "$1" ]; then printf file; else printf missing; fi`, "sh", dest})
+// Multipass exec can print startup progress on stdout before the guest runs.
+// Mark only upload metadata. Paths are positional arguments to the fixed script.
+func (r *fileUploadResource) uploadMetadata(ctx context.Context, instance, script string, args ...string) (string, error) {
+	const marker = "\n__MULTIPASS_UPLOAD__="
+	const header = "printf \"" + marker + "\" || exit 1\n"
+	command := []string{"sh", "-c", header + script, "sh"}
+	out, err := r.client.ExecCapture(ctx, instance, append(command, args...))
 	if err != nil {
 		return "", err
 	}
-	kind := string(out)
+	_, result, ok := strings.Cut(string(out), marker)
+	if !ok || result == "" || strings.Contains(result, marker) {
+		return "", errors.New("missing or ambiguous guest upload metadata")
+	}
+	return result, nil
+}
+
+func (r *fileUploadResource) remotePathKind(ctx context.Context, instance, dest string) (string, error) {
+	// A negative existence test can also mean the guest user cannot search
+	// an ancestor. Require access to the nearest existing parent before
+	// reporting a missing path and relinquishing ownership on refresh.
+	const inspect = `if [ -d "$1" ]; then
+    printf directory
+elif [ -e "$1" ] || [ -L "$1" ]; then
+    printf file
+else
+    parent=$1
+    while [ ! -e "$parent" ] && [ ! -L "$parent" ]; do
+        case "$parent" in
+            .|/) exit 1 ;;
+            */*) parent=${parent%/*}; parent=${parent:-/} ;;
+            *) parent=. ;;
+        esac
+    done
+    [ -d "$parent" ] && [ -x "$parent" ] || exit 1
+    printf missing
+fi`
+	kind, err := r.uploadMetadata(ctx, instance, inspect, dest)
+	if err != nil {
+		return "", err
+	}
 	switch kind {
 	case "directory", "file", "missing":
 		return kind, nil
@@ -445,6 +604,44 @@ func (r *fileUploadResource) remotePathKind(ctx context.Context, instance, dest 
 
 func legacyRecursiveUpload(model *fileUploadResourceModel) bool {
 	return model.Recursive.ValueBool() && !hasStringValue(model.ResolvedDestination)
+}
+
+func importedUpload(model *fileUploadResourceModel) bool {
+	return model.Source.IsNull() && model.Content.IsNull()
+}
+
+// Versions 2.2.0 through 2.3.1 appended the inline filename when refreshing
+// a pre-2.2 import, but only after finding a directory at the imported path.
+// Match their exact path.Join result and leave real transfers alone.
+func (m *fileUploadResourceModel) repairLegacyDirectoryImport() bool {
+	if !importedUpload(m) || !m.ContentHash.IsNull() || !m.Directory.Equal(types.BoolValue(false)) ||
+		m.ResolvedDestination.ValueString() != guestpath.Join(m.Destination.ValueString(), "stream_output.dat") {
+		return false
+	}
+	m.ResolvedDestination = m.Destination
+	m.Directory = types.BoolValue(true)
+	return true
+}
+
+// Ordinary file uploads always used the transfer directory. Directory merges
+// and imports could use the mapped working directory in older releases.
+func needsAbsoluteUploadPath(model *fileUploadResourceModel) bool {
+	return !guestpath.IsAbs(model.ResolvedDestination.ValueString()) &&
+		(model.Directory.IsNull() || model.Directory.ValueBool() || importedUpload(model))
+}
+
+func ambiguousRelativeUpload(model *fileUploadResourceModel) bool {
+	if !hasStringValue(model.ResolvedDestination) {
+		// Pre-2.2 imports have no resolved path.
+		return importedUpload(model) && hasStringValue(model.Destination) && !guestpath.IsAbs(model.Destination.ValueString())
+	}
+	// A new import has a recorded path and a null type until the first guest check.
+	return !model.Directory.IsNull() && needsAbsoluteUploadPath(model)
+}
+
+// Preserve the guest's interpretation of symlinks followed by "..".
+func guestChildPath(parent, child string) string {
+	return strings.TrimSuffix(parent, "/") + "/" + child
 }
 
 // Upgrade only an unchanged payload's hash; refresh must not hide pending edits.
@@ -466,41 +663,112 @@ func upgradeLegacyUploadHash(model *fileUploadResourceModel) {
 	}
 }
 
+var errUnknownLegacyDestination = errors.New("The destination disappeared before the provider could determine whether it was a file or a directory. If it was a directory, restore it and refresh again. If it was a file, check for conflicting files before explicitly replacing the upload.")
+
 func (r *fileUploadResource) resolveLegacyUpload(ctx context.Context, model *fileUploadResourceModel) error {
-	if !hasStringValue(model.ResolvedDestination) {
-		dest := model.Destination.ValueString()
-		if dest == "" {
-			return fmt.Errorf("destination must be non-empty")
-		}
-		kind, err := r.remotePathKind(ctx, model.Instance.ValueString(), dest)
-		if err != nil {
-			return err
-		}
-		if kind == "directory" {
-			base := "stream_output.dat"
-			if hasStringValue(model.Source) {
-				base = filepath.Base(model.Source.ValueString())
-			}
-			dest = guestpath.Join(dest, base)
-		}
-		model.ResolvedDestination = types.StringValue(dest)
-		model.Directory = types.BoolValue(false)
+	model.repairLegacyDirectoryImport()
+	// Before 2.2, imports stored the exact path only in destination. No
+	// transfer took place, so there is no child filename to append.
+	if importedUpload(model) && !hasStringValue(model.ResolvedDestination) {
+		model.ResolvedDestination = model.Destination
 	}
-	if model.Directory.IsNull() || model.Directory.IsUnknown() {
+	base := "stream_output.dat"
+	if !hasStringValue(model.ResolvedDestination) {
+		if hasStringValue(model.Source) {
+			base = filepath.Base(model.Source.ValueString())
+		}
+	} else if model.Directory.IsNull() || model.Directory.IsUnknown() {
 		kind, err := r.remotePathKind(ctx, model.Instance.ValueString(), model.ResolvedDestination.ValueString())
 		if err != nil {
 			return err
 		}
+		if kind == "missing" {
+			return errUnknownLegacyDestination
+		}
 		model.Directory = types.BoolValue(kind == "directory")
 	}
-	dest := guestpath.Clean(model.ResolvedDestination.ValueString())
-	if dest == "." || dest == "/" || dest == ".." {
-		return fmt.Errorf("refusing ownership of broad destination %q", dest)
-	}
-	return nil
+	_, err := r.resolveUploadDestination(ctx, model, base, true)
+	return err
 }
 
-func (r *fileUploadResource) transferUpload(ctx context.Context, model *fileUploadResourceModel) (diags diag.Diagnostics) {
+// Report whether the payload is a child of a directory we just inspected.
+func (r *fileUploadResource) resolveUploadDestination(ctx context.Context, model *fileUploadResourceModel, base string, legacyFile bool) (parentExists bool, err error) {
+	if !hasStringValue(model.ResolvedDestination) {
+		dest := model.Destination.ValueString()
+		if dest == "" {
+			return false, fmt.Errorf("destination must be non-empty")
+		}
+		kind, err := r.remotePathKind(ctx, model.Instance.ValueString(), dest)
+		if err != nil {
+			return false, err
+		}
+		if legacyFile {
+			// Once the destination has disappeared, only a directory lets
+			// us identify a child without claiming a replacement file.
+			unverified := unverifiedLegacyFile(model)
+			model.Directory = types.BoolValue(false)
+			if kind == "missing" || (unverified && kind != "directory") {
+				return false, errUnknownLegacyDestination
+			}
+		}
+		if kind == "directory" {
+			dest = guestChildPath(dest, base)
+			parentExists = true
+		}
+		model.ResolvedDestination = types.StringValue(dest)
+	}
+	dest := model.ResolvedDestination.ValueString()
+	if clean := guestpath.Clean(dest); clean == "." || clean == "/" || clean == ".." {
+		return false, fmt.Errorf("refusing ownership of broad destination %q", dest)
+	}
+	if model.Directory.ValueBool() || needsAbsoluteUploadPath(model) {
+		absolute, err := r.checkedUploadPath(ctx, model.Instance.ValueString(), dest, model.Directory.ValueBool())
+		if err != nil {
+			return false, err
+		}
+		model.ResolvedDestination = types.StringValue(absolute)
+	}
+	return parentExists, nil
+}
+
+// Recheck recorded directories too: a symlink can change between applies.
+// Keep the original guest path for transfer and deletion. The physical path
+// is only for checking ownership, including when parents don't exist yet.
+func (r *fileUploadResource) checkedUploadPath(ctx context.Context, instance, dest string, directory bool) (string, error) {
+	script := "pwd -P"
+	if directory {
+		script += ` && realpath -m -- "$1"`
+	}
+	out, err := r.uploadMetadata(ctx, instance, script, dest)
+	if err != nil {
+		return "", fmt.Errorf("resolving guest upload path %q: %w", dest, err)
+	}
+	validPath := func(p string) bool {
+		return guestpath.IsAbs(p) && !strings.ContainsAny(p, "\x00\r\n") && guestpath.Clean(p) == p
+	}
+	root, physical, hasPath := strings.Cut(strings.TrimSuffix(out, "\n"), "\n")
+	root = strings.TrimSuffix(root, "\r")
+	if !validPath(root) || hasPath != directory {
+		return "", fmt.Errorf("invalid guest upload path response %q", out)
+	}
+	if !guestpath.IsAbs(dest) {
+		dest = guestChildPath(root, dest)
+	}
+	if directory {
+		physical = strings.TrimSuffix(physical, "\r")
+		if !validPath(physical) {
+			return "", fmt.Errorf("invalid physical upload directory %q", physical)
+		}
+	} else {
+		physical = guestpath.Clean(dest)
+	}
+	if physical == "/" || physical == root || strings.HasPrefix(root, physical+"/") {
+		return "", fmt.Errorf("refusing ownership of %q: the guest working directory and its ancestors are protected", dest)
+	}
+	return dest, nil
+}
+
+func (r *fileUploadResource) transferUpload(ctx context.Context, model *fileUploadResourceModel, requireMissing bool) (diags diag.Diagnostics) {
 	src, content, d := r.prepareLocalSource(model)
 	diags.Append(d...)
 	if diags.HasError() {
@@ -517,85 +785,43 @@ func (r *fileUploadResource) transferUpload(ctx context.Context, model *fileUplo
 		directory = info.IsDir()
 		base = filepath.Base(src)
 	}
-	dest := model.ResolvedDestination.ValueString()
-	if !hasStringValue(model.ResolvedDestination) {
-		if hasStringValue(model.ID) && !legacyRecursiveUpload(model) {
-			if err := r.resolveLegacyUpload(ctx, model); err != nil {
-				diags.AddError("Unknown upload ownership", err.Error())
-				return
-			}
-			dest = model.ResolvedDestination.ValueString()
-		} else {
-			dest = model.Destination.ValueString()
-			if dest == "" {
-				diags.AddError("Invalid destination", "Destination must be non-empty")
-				return
-			}
-			kind, err := r.remotePathKind(ctx, model.Instance.ValueString(), dest)
-			if err != nil {
-				diags.AddError("Failed to resolve upload destination", err.Error())
-				return
-			}
-			if kind == "directory" {
-				dest = guestpath.Join(dest, base)
-			}
-		}
-	}
 	if !model.Directory.IsNull() && !model.Directory.IsUnknown() && model.Directory.ValueBool() != directory {
 		diags.AddError("Upload payload type changed", "Replace the upload resource when changing between a file and a directory.")
 		return
 	}
-	model.ResolvedDestination = types.StringValue(dest)
 	model.Directory = types.BoolValue(directory)
-	if err := r.resolveLegacyUpload(ctx, model); err != nil {
+	parentExists, err := r.resolveUploadDestination(ctx, model, base, false)
+	if err != nil {
 		diags.AddError("Invalid upload ownership", err.Error())
 		return
 	}
+	dest := model.ResolvedDestination.ValueString()
 	instance := model.Instance.ValueString()
 	kind, err := r.remotePathKind(ctx, instance, dest)
 	if err != nil {
 		diags.AddError("Failed to inspect owned path", err.Error())
 		return
 	}
+	if requireMissing && kind != "missing" {
+		diags.AddError("Upload destination occupied", fmt.Sprintf("The prior state cannot confirm ownership of the %s at %q on instance %q. Inspect the guest and move the conflicting path aside or choose a different destination before retrying.", kind, dest, instance))
+		return
+	}
 	if (directory && kind == "file") || (!directory && kind == "directory") {
 		diags.AddError("Destination type changed", "The owned path has the wrong file type; refusing to overwrite it.")
 		return
 	}
-	opts := multipasscli.TransferOptions{Destination: instance + ":" + dest, Recursive: directory, Parents: model.CreateParents.ValueBool()}
+	// Multipass --parents walks every component with lstat and rejects symlinks.
+	// Keep the guest's interpretation of ".." and omit that walk for known parents.
+	opts := multipasscli.TransferOptions{Destination: instance + ":" + dest, Recursive: directory, Parents: model.CreateParents.ValueBool() && !parentExists}
 	if content != nil {
 		opts.Stdin = content
 	} else {
 		opts.Sources = []string{src}
 	}
-	if directory && kind == "directory" {
-		// Transfer into a private staging directory, then merge contents at the exact owned root.
-		out, err := r.client.ExecCapture(ctx, instance, []string{"mktemp", "-d", "/tmp/multipass-upload.XXXXXXXXXX"})
-		if err != nil {
-			diags.AddError("Failed to stage upload", err.Error())
-			return
-		}
-		stage := strings.TrimSpace(string(out))
-		if !strings.HasPrefix(stage, "/tmp/multipass-upload.") || guestpath.Dir(stage) != "/tmp" {
-			diags.AddError("Invalid upload staging path", stage)
-			return
-		}
-		defer func() {
-			cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
-			defer cancel()
-			if err := r.client.Exec(cleanupCtx, instance, []string{"rm", "-rf", "--", stage}); err != nil {
-				diags.AddWarning("Failed to clean upload staging", fmt.Sprintf("Remove %q after checking the transfer: %v", stage, err))
-			}
-		}()
-		opts.Destination = instance + ":" + stage
-		if err := r.client.Transfer(ctx, opts); err != nil {
-			diags.AddError("Failed to transfer file", err.Error())
-			return
-		}
-		if err := r.client.Exec(ctx, instance, []string{"cp", "-a", "--", guestpath.Join(stage, base) + "/.", dest}); err != nil {
-			diags.AddError("Failed to install upload", err.Error())
-			return
-		}
-	} else if err := r.client.Transfer(ctx, opts); err != nil {
+	if requireMissing || directory && kind == "directory" {
+		return r.stageUpload(ctx, instance, dest, opts, requireMissing)
+	}
+	if err := r.client.Transfer(ctx, opts); err != nil {
 		diags.AddError("Failed to transfer file", err.Error())
 		return
 	}

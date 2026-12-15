@@ -139,6 +139,9 @@ func TestProviderServerAddressConfiguration(t *testing.T) {
 				if !ok || data.client == nil {
 					t.Fatal("missing configured provider data")
 				}
+				if !data.customServer {
+					t.Fatal("explicit or inherited daemon address treated as the default local daemon")
+				}
 				instances, err := data.client.ListInstances(context.Background(), false)
 				if err != nil {
 					t.Fatal(err)

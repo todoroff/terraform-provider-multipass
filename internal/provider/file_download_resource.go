@@ -31,6 +31,7 @@ var (
 	_ resource.Resource                = (*fileDownloadResource)(nil)
 	_ resource.ResourceWithConfigure   = (*fileDownloadResource)(nil)
 	_ resource.ResourceWithImportState = (*fileDownloadResource)(nil)
+	_ resource.ResourceWithModifyPlan  = (*fileDownloadResource)(nil)
 )
 
 // NewFileDownloadResource registers the download resource with the provider.
@@ -158,6 +159,31 @@ func (r *fileDownloadResource) Configure(_ context.Context, req resource.Configu
 	r.commandTimeout = data.commandTimeout
 }
 
+// Changing transfer options must not rewrite a protected download. Keep its
+// computed values known at plan time too, so downstream triggers stay stable.
+func (plan *fileDownloadResourceModel) retainProtectedDownload(state fileDownloadResourceModel) bool {
+	if !plan.Overwrite.Equal(types.BoolValue(false)) || !plan.Recursive.Equal(state.Recursive) ||
+		!plan.Instance.Equal(state.Instance) || !plan.Source.Equal(state.Source) ||
+		!plan.Destination.Equal(state.Destination) || !plan.Triggers.Equal(state.Triggers) {
+		return false
+	}
+	plan.ContentHash = state.ContentHash
+	plan.ResolvedDestination = state.ResolvedDestination
+	return true
+}
+
+func (r *fileDownloadResource) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
+	if req.State.Raw.IsNull() || req.Plan.Raw.IsNull() {
+		return
+	}
+	var plan, state fileDownloadResourceModel
+	resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
+	resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
+	if !resp.Diagnostics.HasError() && plan.retainProtectedDownload(state) {
+		resp.Diagnostics.Append(resp.Plan.Set(ctx, &plan)...)
+	}
+}
+
 func (r *fileDownloadResource) Create(ctx context.Context, req resource.CreateRequest, resp *resource.CreateResponse) {
 	if r.client == nil {
 		resp.Diagnostics.AddError("Client not configured", "The provider Multipass client was not configured.")
@@ -200,21 +226,13 @@ func (r *fileDownloadResource) Read(ctx context.Context, req resource.ReadReques
 		return
 	}
 
-	if _, err := r.client.GetInstance(ctx, state.Instance.ValueString()); err != nil {
-		if errors.Is(err, multipasscli.ErrNotFound) {
-			resp.State.RemoveResource(ctx)
-			return
-		}
-		resp.Diagnostics.AddError("Failed to verify instance", err.Error())
-		return
-	}
-
+	// The local download remains managed even if its source VM has gone away.
 	dest, err := downloadedPath(&state)
 	if err != nil {
 		resp.Diagnostics.AddError("Invalid destination", err.Error())
 		return
 	}
-	if _, err := os.Stat(dest); os.IsNotExist(err) {
+	if err := checkDownloadType(dest, state.Recursive.ValueBool()); os.IsNotExist(err) {
 		resp.Diagnostics.AddWarning("Destination missing", "Local destination is missing; resource will be recreated on next apply.")
 		resp.State.RemoveResource(ctx)
 		return
@@ -233,8 +251,9 @@ func (r *fileDownloadResource) Update(ctx context.Context, req resource.UpdateRe
 		return
 	}
 
-	var plan fileDownloadResourceModel
+	var plan, state fileDownloadResourceModel
 	resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
+	resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
 	if resp.Diagnostics.HasError() {
 		return
 	}
@@ -242,6 +261,23 @@ func (r *fileDownloadResource) Update(ctx context.Context, req resource.UpdateRe
 	updateTimeout, diags := plan.Timeouts.Update(ctx, r.commandTimeout)
 	resp.Diagnostics.Append(diags...)
 	if resp.Diagnostics.HasError() {
+		return
+	}
+	if plan.retainProtectedDownload(state) {
+		// The saved plan promises the previous hash. A new download may differ.
+		dest, err := downloadedPath(&state)
+		if err != nil {
+			resp.Diagnostics.AddError("Invalid destination", err.Error())
+			return
+		}
+		if err := checkDownloadType(dest, state.Recursive.ValueBool()); os.IsNotExist(err) {
+			resp.Diagnostics.AddError("Protected download missing", fmt.Sprintf("The local download at %q is missing. Run Terraform plan again to schedule a fresh download.", dest))
+			return
+		} else if err != nil {
+			resp.Diagnostics.AddError("Failed to inspect destination", err.Error())
+			return
+		}
+		resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
 		return
 	}
 	ctx, cancel := context.WithTimeout(ctx, updateTimeout)
@@ -305,6 +341,23 @@ func downloadedPath(model *fileDownloadResourceModel) (string, error) {
 		}
 	}
 	return dest, nil
+}
+
+// A replacement at the recorded path cannot inherit the download's hash if
+// its type differs. Let the caller handle a genuinely missing path separately.
+func checkDownloadType(dest string, recursive bool) error {
+	info, err := os.Stat(dest)
+	if err != nil {
+		return err
+	}
+	if recursive && info.IsDir() || !recursive && info.Mode().IsRegular() {
+		return nil
+	}
+	expected := "a regular file"
+	if recursive {
+		expected = "a directory"
+	}
+	return fmt.Errorf("the local download at %q changed type. Expected %s. Restore the original download or move the replacement aside and run Terraform plan again", dest, expected)
 }
 
 func (r *fileDownloadResource) ImportState(ctx context.Context, req resource.ImportStateRequest, resp *resource.ImportStateResponse) {
@@ -567,9 +620,7 @@ func (r *fileDownloadResource) fetchFileBytes(ctx context.Context, model *fileDo
 	return data, diags
 }
 
-func (r *fileDownloadResource) fetchDirectoryTar(ctx context.Context, model *fileDownloadResourceModel) ([]byte, diag.Diagnostics) {
-	var diags diag.Diagnostics
-
+func (r *fileDownloadResource) fetchDirectoryTar(ctx context.Context, model *fileDownloadResourceModel) (data []byte, diags diag.Diagnostics) {
 	instance := model.Instance.ValueString()
 	source := model.Source.ValueString()
 	if instance == "" || source == "" {
@@ -581,11 +632,27 @@ func (r *fileDownloadResource) fetchDirectoryTar(ctx context.Context, model *fil
 	// Archive contents, matching the direct-transfer path's directory layout.
 	// Keeping source relative also preserves Multipass's guest working directory.
 	createCmd := []string{"tar", "-C", source, "-cf", tmpTar, "."}
-	if err := r.client.Exec(ctx, instance, createCmd); err != nil {
-		diags.AddError("Failed to archive remote directory", err.Error())
+	archiveErr := r.client.Exec(ctx, instance, createCmd)
+
+	// Even a failed tar can leave a partial archive. Give cleanup its own
+	// deadline in case the original operation timed out or was canceled.
+	defer func() {
+		if errors.Is(archiveErr, multipasscli.ErrNotStarted) {
+			// A cleanup exec could start a stopped VM for a nonexistent archive.
+			return
+		}
+		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+		defer cancel()
+		if err := r.client.Exec(cleanupCtx, instance, []string{"rm", "-f", tmpTar}); err != nil {
+			diags.AddWarning("Failed to remove guest download archive",
+				fmt.Sprintf("Check %q on instance %q and remove any remaining archive. Cleanup failed with %v", tmpTar, instance, err))
+		}
+	}()
+
+	if archiveErr != nil {
+		diags.AddError("Failed to archive remote directory", archiveErr.Error())
 		return nil, diags
 	}
-	defer r.client.Exec(ctx, instance, []string{"rm", "-f", tmpTar})
 
 	data, err := r.client.TransferCapture(ctx, multipasscli.TransferOptions{
 		Sources:     []string{fmt.Sprintf("%s:%s", instance, tmpTar)},

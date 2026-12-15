@@ -39,6 +39,7 @@ type Client interface {
 	RestartInstance(ctx context.Context, name string) error
 	DeleteInstance(ctx context.Context, name string, purge bool) error
 	RecoverInstance(ctx context.Context, name string) error
+	GetPrimary(ctx context.Context) (string, error)
 	SetPrimary(ctx context.Context, name string) error
 	ListImages(ctx context.Context, refresh bool) ([]models.Image, error)
 	ListNetworks(ctx context.Context, refresh bool) ([]models.Network, error)
@@ -49,6 +50,7 @@ type Client interface {
 	ListSnapshots(ctx context.Context, instance string) ([]models.Snapshot, error)
 	CreateSnapshot(ctx context.Context, instance, name, comment string) (string, error)
 	DeleteSnapshot(ctx context.Context, instance, name string, purge bool) error
+	MountsEnabled(ctx context.Context) (bool, error)
 	Mount(ctx context.Context, instance string, mount models.Mount) error
 	Unmount(ctx context.Context, instance string, mount models.Mount) error
 	Transfer(ctx context.Context, opts TransferOptions) error
@@ -241,15 +243,22 @@ func (c *client) LaunchInstance(ctx context.Context, opts models.LaunchOptions) 
 			cliTimeout = remaining
 		}
 	}
-	args = append(args, "--timeout", fmt.Sprintf("%d", int(cliTimeout.Seconds())))
+	// Multipass rejects zero. The context still enforces sub-second deadlines.
+	args = append(args, "--timeout", fmt.Sprintf("%d", max(1, int(cliTimeout.Seconds()))))
 
 	if _, err := c.runWithStdin(ctx, stdin, args...); err != nil {
 		var cliErr *CLIError
 		if errors.As(err, &cliErr) {
-			detail, ok := strings.CutPrefix(withoutKnownWarnings(cliErr.Stderr), "launch failed: ")
+			diagnostic := cliErr.Diagnostic()
+			detail, ok := strings.CutPrefix(diagnostic, "launch failed: ")
 			detail = strings.TrimPrefix(detail, "The following errors occurred:\n")
 			if ok && (detail == fmt.Sprintf("instance %q already exists", opts.Name) || detail == fmt.Sprintf("instance %q is being prepared", opts.Name)) {
-				return fmt.Errorf("%w: %w", ErrAlreadyExists, err)
+				// A definitive collision takes precedence even if the deadline
+				// elapsed while collecting the command's exit status.
+				return fmt.Errorf("%w: %w", ErrAlreadyExists, cliErr)
+			}
+			if diagnostic == "Timed out waiting for instance launch." {
+				return fmt.Errorf("%w: %w", ErrTimeout, cliErr)
 			}
 		}
 		return err
@@ -272,7 +281,9 @@ func (c *client) ExecCapture(ctx context.Context, instance string, command []str
 		return nil, fmt.Errorf("exec command cannot be empty")
 	}
 
-	args := []string{"exec", instance, "--"}
+	// Match transfer's guest-relative paths even when the host working
+	// directory is mounted in the instance.
+	args := []string{"exec", "--no-map-working-directory", instance, "--"}
 	args = append(args, command...)
 
 	return c.run(ctx, args...)
@@ -317,6 +328,14 @@ func (c *client) DeleteInstance(ctx context.Context, name string, purge bool) er
 
 func (c *client) RecoverInstance(ctx context.Context, name string) error {
 	return c.runSimple(ctx, "recover", name)
+}
+
+func (c *client) GetPrimary(ctx context.Context) (string, error) {
+	out, err := c.run(ctx, "get", "--raw", "client.primary-name")
+	if err != nil {
+		return "", err
+	}
+	return strings.TrimSpace(ansiRegex.ReplaceAllString(string(out), "")), nil
 }
 
 func (c *client) SetPrimary(ctx context.Context, name string) error {
@@ -408,7 +427,7 @@ func (c *client) CreateAlias(ctx context.Context, alias models.Alias) error {
 	}
 	args := []string{"alias", "--no-map-working-directory"}
 
-	command := aliasCommand(alias.Command, alias.WorkingDirectory)
+	command := AliasCommand(alias.Command, alias.WorkingDirectory)
 
 	args = append(args, fmt.Sprintf("%s:%s", alias.Instance, command))
 	args = append(args, alias.Name)
@@ -503,6 +522,22 @@ func (c *client) DeleteSnapshot(ctx context.Context, instance, name string, purg
 	return nil
 }
 
+func (c *client) MountsEnabled(ctx context.Context) (bool, error) {
+	out, err := c.run(ctx, "get", "--raw", "local.privileged-mounts")
+	if err != nil {
+		return false, err
+	}
+	value := strings.TrimSpace(ansiRegex.ReplaceAllString(string(out), ""))
+	switch strings.ToLower(value) {
+	case "true", "on", "yes", "1":
+		return true, nil
+	case "false", "off", "no", "0":
+		return false, nil
+	default:
+		return false, fmt.Errorf("invalid local.privileged-mounts setting %q", value)
+	}
+}
+
 func (c *client) Mount(ctx context.Context, instance string, mount models.Mount) error {
 	if mount.ReadOnly {
 		return fmt.Errorf("read-only mounts are not supported by the Multipass CLI")
@@ -532,17 +567,16 @@ func (c *client) Unmount(ctx context.Context, instance string, mount models.Moun
 		return fmt.Errorf("instance name is required for umount")
 	}
 
-	var args []string
 	if mount.InstancePath == "" {
-		// No path -> unmount all mounts for this instance, per Multipass CLI docs.
-		args = []string{"umount", instance}
-	} else {
-		path := mount.InstancePath
-		target := fmt.Sprintf("%s:%s", instance, path)
-		args = []string{"umount", target}
+		return fmt.Errorf("instance path is required for umount")
+	}
+	// Multiple separators can leave the CLI without a target and cause it
+	// to remove every mount on the instance.
+	if strings.Contains(instance, ":") || strings.Contains(mount.InstancePath, ":") {
+		return fmt.Errorf("cannot safely unmount a target containing a colon")
 	}
 
-	if _, err := c.run(ctx, args...); err != nil {
+	if _, err := c.run(ctx, "umount", instance+":"+mount.InstancePath); err != nil {
 		return err
 	}
 
@@ -666,30 +700,22 @@ func (c *client) runWithStdin(ctx context.Context, stdin []byte, args ...string)
 		return stdout.Bytes(), nil
 	}
 
-	if ctx.Err() == context.DeadlineExceeded {
-		return nil, fmt.Errorf("%w: %s", ErrTimeout, strings.Join(args, " "))
-	}
-
 	stdoutStr := strings.TrimSpace(ansiRegex.ReplaceAllString(stdout.String(), ""))
 	stderrStr := strings.TrimSpace(ansiRegex.ReplaceAllString(strings.ReplaceAll(stderr.String(), "\r\n", "\n"), ""))
 
-	// Guest stderr is arbitrary application output, not a daemon diagnostic.
-	guestCommand := len(args) > 0 && args[0] == "exec"
-	if isNotFoundError(args, stderrStr) {
-		return nil, fmt.Errorf("%w: %s", ErrNotFound, stderrStr)
-	}
-
-	// Detect Multipass CLI's own --timeout errors
-	if !guestCommand && isTimeoutError(stderrStr) {
-		return nil, fmt.Errorf("%w: %s", ErrTimeout, stderrStr)
-	}
-
-	return nil, &CLIError{
+	cliErr := &CLIError{
 		Command: strings.Join(args, " "),
 		Stdout:  stdoutStr,
 		Stderr:  stderrStr,
 		Err:     err,
 	}
+	if ctx.Err() == context.DeadlineExceeded {
+		return nil, fmt.Errorf("%w: %w", ErrTimeout, cliErr)
+	}
+	if isNotFoundError(args, stderrStr) {
+		return nil, fmt.Errorf("%w: %s", ErrNotFound, stderrStr)
+	}
+	return nil, cliErr
 }
 
 func (c *client) invalidateInstances() {
@@ -728,9 +754,9 @@ func cloneAliases(in []models.Alias) []models.Alias {
 	return out
 }
 
-// aliasCommand returns the command string for a multipass alias. When dir is
+// AliasCommand returns the command string for a multipass alias. When dir is
 // non-empty the command is wrapped so it executes in that directory.
-func aliasCommand(command, dir string) string {
+func AliasCommand(command, dir string) string {
 	if dir != "" {
 		return "bash -c " + shellQuote("cd -- "+shellQuote(dir)+" && exec "+command)
 	}

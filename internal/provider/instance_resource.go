@@ -47,6 +47,7 @@ func NewInstanceResource() resource.Resource {
 type instanceResource struct {
 	versions       models.VersionInfo
 	client         multipasscli.Client
+	customServer   bool
 	defaultImage   string
 	commandTimeout time.Duration
 }
@@ -63,7 +64,10 @@ func (r *instanceResource) Schema(ctx context.Context, _ resource.SchemaRequest,
 				Optional: true, Computed: true,
 				Description:   "Availability zone (Multipass client and daemon >= 1.17). Omission lets Multipass choose on creation and retains placement afterward. Changing explicit placement replaces the VM.",
 				PlanModifiers: []planmodifier.String{stringplanmodifier.UseNonNullStateForUnknown(), stringplanmodifier.RequiresReplaceIfConfigured()},
-				Validators:    []validator.String{stringvalidator.RegexMatches(zoneNamePattern, "must be non-empty and contain no whitespace or NUL characters")},
+				Validators: []validator.String{
+					stringvalidator.RegexMatches(zoneNamePattern, "must be non-empty and contain no whitespace or NUL characters"),
+					stringvalidator.RegexMatches(zoneNonDigit, zoneNameHint),
+				},
 			},
 			"id": schema.StringAttribute{
 				Computed: true,
@@ -136,6 +140,7 @@ func (r *instanceResource) Schema(ctx context.Context, _ resource.SchemaRequest,
 			"cloud_init": schema.StringAttribute{
 				Optional:            true,
 				Sensitive:           true,
+				Validators:          []validator.String{stringvalidator.ConflictsWith(path.MatchRoot("cloud_init_file"))},
 				Description:         "Inline cloud-init YAML applied at launch. Mutually exclusive with `cloud_init_file`. Forces recreation.",
 				MarkdownDescription: "Inline cloud-init YAML applied at launch. Mutually exclusive with `cloud_init_file`. Forces recreation.",
 				PlanModifiers: []planmodifier.String{
@@ -222,10 +227,12 @@ func (r *instanceResource) Schema(ctx context.Context, _ resource.SchemaRequest,
 				NestedObject: schema.NestedBlockObject{
 					Attributes: map[string]schema.Attribute{
 						"host_path": schema.StringAttribute{
-							Required: true,
+							Required:   true,
+							Validators: []validator.String{stringvalidator.LengthAtLeast(1)},
 						},
 						"instance_path": schema.StringAttribute{
-							Required: true,
+							Required:   true,
+							Validators: []validator.String{stringvalidator.LengthAtLeast(1)},
 						},
 						"read_only": schema.BoolAttribute{
 							Optional:    true,
@@ -252,6 +259,7 @@ func (r *instanceResource) Configure(_ context.Context, req resource.ConfigureRe
 
 	data := req.ProviderData.(providerData)
 	r.client = data.client
+	r.customServer = data.customServer
 	r.versions = data.versions
 	r.defaultImage = data.defaultImage
 	r.commandTimeout = data.commandTimeout
@@ -272,9 +280,17 @@ func (r *instanceResource) Create(ctx context.Context, req resource.CreateReques
 		resp.Diagnostics.AddAttributeError(path.Root("name"), "Invalid instance name", "Instance name must be known and non-empty before launch.")
 		return
 	}
+	resp.Diagnostics.Append(r.validateMounts(plan.Mounts)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
 	if !plan.Zone.IsNull() && !plan.Zone.IsUnknown() {
 		if !zoneNamePattern.MatchString(plan.Zone.ValueString()) {
 			resp.Diagnostics.AddAttributeError(path.Root("zone"), "Invalid availability zone", "Zone must be non-empty and contain no whitespace or NUL characters.")
+			return
+		}
+		if !zoneNonDigit.MatchString(plan.Zone.ValueString()) {
+			resp.Diagnostics.AddAttributeError(path.Root("zone"), "Invalid availability zone", zoneNameHint)
 			return
 		}
 		if err := multipasscli.RequireZones(r.versions); err != nil {
@@ -343,6 +359,7 @@ func (r *instanceResource) Create(ctx context.Context, req resource.CreateReques
 			return
 		}
 	}
+	var unready *models.Instance
 	launchErr := r.client.LaunchInstance(createCtx, opts)
 	if launchErr != nil {
 		if !errors.Is(launchErr, multipasscli.ErrTimeout) {
@@ -361,15 +378,23 @@ func (r *instanceResource) Create(ctx context.Context, req resource.CreateReques
 			recoveryTimeout := 5 * time.Minute
 			recoveryCtx, recoveryCancel := context.WithTimeout(ctx, recoveryTimeout)
 			defer recoveryCancel()
-			if recoverErr := r.waitForInstanceAfterTimeout(recoveryCtx, opts.Name, recoveryTimeout); recoverErr != nil {
-				resp.Diagnostics.AddError("Launch timed out and instance not found", fmt.Sprintf(
-					"The launch command timed out and instance %q was not available after %s of recovery: %v. Check 'multipass list' before retrying. Original error: %s",
-					opts.Name, recoveryTimeout, recoverErr, launchErr))
-				return
+			observed, recoverErr := r.waitForInstanceAfterTimeout(recoveryCtx, opts.Name)
+			if recoverErr != nil {
+				if observed == nil {
+					resp.Diagnostics.AddError("Launch timed out and instance not found", fmt.Sprintf(
+						"Recovery ended without finding instance %q: %v. Check 'multipass list' before retrying. Original error: %s",
+						opts.Name, recoverErr, launchErr))
+					return
+				}
+				unready = observed
+				resp.Diagnostics.AddError("Launch timed out before instance became ready", fmt.Sprintf(
+					"Instance %q was last seen in state %q and is retained for cleanup. Recovery ended: %v. Original error: %s",
+					opts.Name, observed.State, recoverErr, launchErr))
+			} else {
+				// Cloud-init shares the remaining recovery budget and request cancellation.
+				createCtx = recoveryCtx
+				resp.Diagnostics.AddWarning("Launch timed out but instance was created", fmt.Sprintf("The launch command timed out, but instance %q was successfully created by the Multipass daemon.", opts.Name))
 			}
-			// Cloud-init shares the remaining recovery budget and request cancellation.
-			createCtx = recoveryCtx
-			resp.Diagnostics.AddWarning("Launch timed out but instance was created", fmt.Sprintf("The launch command timed out, but instance %q was successfully created by the Multipass daemon.", opts.Name))
 		}
 	}
 
@@ -377,6 +402,10 @@ func (r *instanceResource) Create(ctx context.Context, req resource.CreateReques
 	// subsequently fails. Resolve computed launch defaults and initialize remote
 	// metadata so a failed refresh cannot leave unknown values in saved state.
 	plan.ID = types.StringValue(opts.Name)
+	if opts.Primary {
+		// Earlier failures can also prevent the client setting from being applied.
+		plan.Primary = types.BoolValue(false)
+	}
 	if plan.Zone.IsUnknown() {
 		plan.Zone = types.StringNull()
 	}
@@ -393,9 +422,21 @@ func (r *instanceResource) Create(ctx context.Context, req resource.CreateReques
 		resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
 	}()
 
+	if unready != nil {
+		plan.Mounts = []mountConfigModel{}
+		resp.Diagnostics.Append(applyInstanceToModel(ctx, unready, &plan, true)...)
+		return
+	}
 	if launchErr != nil && !errors.Is(launchErr, multipasscli.ErrTimeout) {
 		resp.Diagnostics.Append(r.refreshState(ctx, opts.Name, &plan)...)
 		return
+	}
+
+	if errors.Is(launchErr, multipasscli.ErrTimeout) && len(plan.Mounts) > 0 {
+		if err := r.recoverLaunchMounts(createCtx, &plan); err != nil {
+			resp.Diagnostics.AddError("Failed to recover launch mounts", err.Error())
+			return
+		}
 	}
 
 	if plan.WaitForCloudInit.ValueBool() {
@@ -412,13 +453,32 @@ func (r *instanceResource) Create(ctx context.Context, req resource.CreateReques
 	}
 
 	if opts.Primary {
-		if err := r.client.SetPrimary(ctx, opts.Name); err != nil {
-			resp.Diagnostics.AddWarning("Failed to set primary", err.Error())
+		if err := r.ensurePrimary(ctx, opts.Name); err != nil {
+			resp.Diagnostics.AddError("Failed to set primary", fmt.Sprintf("The VM was created but could not be confirmed as primary: %v. Terraform may plan to replace the VM on retry.", err))
+		} else {
+			plan.Primary = types.BoolValue(true)
 		}
 	}
 
 	refreshDiags := r.refreshState(ctx, opts.Name, &plan)
 	resp.Diagnostics.Append(refreshDiags...)
+}
+
+func (r *instanceResource) ensurePrimary(ctx context.Context, name string) error {
+	err := r.client.SetPrimary(ctx, name)
+	if err == nil {
+		return nil
+	}
+	// A timed-out write may have taken effect. Avoid failing creation when
+	// the actual client setting already matches the request.
+	current, readErr := r.client.GetPrimary(ctx)
+	if readErr != nil {
+		return fmt.Errorf("%w (checking the primary name also failed: %v)", err, readErr)
+	}
+	if current != name {
+		return err
+	}
+	return nil
 }
 
 func (r *instanceResource) Read(ctx context.Context, req resource.ReadRequest, resp *resource.ReadResponse) {
@@ -468,6 +528,7 @@ func (r *instanceResource) Read(ctx context.Context, req resource.ReadRequest, r
 		}
 	}
 
+	fromList := false
 	if err != nil {
 		if errors.Is(err, multipasscli.ErrNotFound) {
 			tflog.Info(ctx, "Multipass instance no longer exists", map[string]any{"name": name})
@@ -479,6 +540,7 @@ func (r *instanceResource) Read(ctx context.Context, req resource.ReadRequest, r
 		// queries the daemon, same as refreshState does.
 		tflog.Warn(ctx, "multipass info failed in Read, falling back to list", map[string]any{"name": name, "error": err.Error()})
 		instance, err = r.getInstanceFromList(ctx, name)
+		fromList = true
 		if err != nil {
 			resp.Diagnostics.AddError("Failed to read instance", err.Error())
 			return
@@ -493,6 +555,7 @@ func (r *instanceResource) Read(ctx context.Context, req resource.ReadRequest, r
 			resp.Diagnostics.AddWarning("Failed to auto-recover soft-deleted instance", recErr.Error())
 		} else {
 			instance, err = r.client.GetInstance(ctx, name)
+			fromList = false
 			if err != nil {
 				resp.Diagnostics.AddError("Failed to read instance after auto-recover", err.Error())
 				return
@@ -515,7 +578,15 @@ func (r *instanceResource) Read(ctx context.Context, req resource.ReadRequest, r
 
 	// Ensure id is always set — important after import where only name is populated.
 	state.ID = types.StringValue(name)
-	resp.Diagnostics.Append(applyInstanceToModel(ctx, instance, &state)...)
+	resp.Diagnostics.Append(applyInstanceToModel(ctx, instance, &state, fromList)...)
+	if state.Primary.ValueBool() {
+		current, err := r.client.GetPrimary(ctx)
+		if err != nil {
+			resp.Diagnostics.AddWarning("Failed to check primary instance", err.Error())
+		} else {
+			state.Primary = types.BoolValue(current == name)
+		}
+	}
 	if strings.EqualFold(instance.State, "Unavailable") {
 		resp.Diagnostics.AddWarning("Instance zone unavailable", "Retaining the instance and its last known allocations until its zone is re-enabled.")
 	} else {
@@ -540,14 +611,9 @@ func (r *instanceResource) Update(ctx context.Context, req resource.UpdateReques
 	if resp.Diagnostics.HasError() {
 		return
 	}
-	// A value that was unknown during validation can resolve to true at
-	// apply time. Reject it before unmounting the existing configuration.
-	for i, mount := range plan.Mounts {
-		if mount.ReadOnly.ValueBool() {
-			resp.Diagnostics.AddAttributeError(path.Root("mounts").AtListIndex(i).AtName("read_only"),
-				"Unsupported read-only mount", "The Multipass CLI does not support read-only mounts. Set read_only to false or omit it.")
-			return
-		}
+	resp.Diagnostics.Append(r.validateMounts(plan.Mounts)...)
+	if resp.Diagnostics.HasError() {
+		return
 	}
 
 	updateTimeout, diags := plan.Timeouts.Update(ctx, r.commandTimeout)
@@ -587,39 +653,26 @@ func (r *instanceResource) Update(ctx context.Context, req resource.UpdateReques
 			return
 		}
 	}
-	resp.Diagnostics.Append(r.resizeInstance(requestCtx, ctx, &plan, &state)...)
+	resp.Diagnostics.Append(r.resizeInstance(requestCtx, ctx, req.Config, &plan, &state)...)
 	if resp.Diagnostics.HasError() {
 		return
 	}
 
 	if plan.Primary.ValueBool() && !state.Primary.ValueBool() {
-		if err := r.client.SetPrimary(ctx, plan.Name.ValueString()); err != nil {
+		if err := r.ensurePrimary(ctx, plan.Name.ValueString()); err != nil {
 			resp.Diagnostics.AddError("Failed to set primary", err.Error())
 			return
 		}
 		state.Primary = plan.Primary
 	}
 
-	toAdd, toRemove := diffMounts(plan.Mounts, state.Mounts)
-	if len(toAdd) > 0 || len(toRemove) > 0 {
-		// Simplify lifecycle: unmount all current mounts, then recreate the
-		// desired set from the plan. This avoids depending on per-path umount
-		// semantics and guarantees the final set matches Terraform config.
-		if err := r.client.Unmount(ctx, plan.Name.ValueString(), models.Mount{}); err != nil {
-			resp.Diagnostics.AddError("Failed to unmount existing mounts", err.Error())
-			return
-		}
-		state.Mounts = []mountConfigModel{}
-
-		for _, m := range plan.Mounts {
-			if err := r.client.Mount(ctx, plan.Name.ValueString(), mountConfigToModel(m)); err != nil {
-				resp.Diagnostics.AddError("Failed to mount directory", err.Error())
-				return
-			}
-			state.Mounts = append(state.Mounts, m)
-		}
+	if err := r.applyMountChanges(requestCtx, ctx, &state, plan.Mounts); err != nil {
+		resp.Diagnostics.AddError("Failed to update mounts", err.Error())
+		return
 	}
 
+	// A list-only refresh cannot resolve these computed plan values.
+	plan.ImageRelease, plan.SnapshotCount = state.ImageRelease, state.SnapshotCount
 	refreshDiags := r.refreshState(ctx, plan.Name.ValueString(), &plan)
 	resp.Diagnostics.Append(refreshDiags...)
 	if resp.Diagnostics.HasError() {
@@ -664,6 +717,7 @@ func (r *instanceResource) ImportState(ctx context.Context, req resource.ImportS
 func (r *instanceResource) refreshState(ctx context.Context, name string, model *instanceResourceModel) diag.Diagnostics {
 	var diags diag.Diagnostics
 	instance, err := r.client.GetInstance(ctx, name)
+	fromList := err != nil
 	if err != nil {
 		// multipass info failed (requires SSH). Fall back to multipass list
 		// which only queries the daemon. This populates core attributes
@@ -685,7 +739,7 @@ func (r *instanceResource) refreshState(ctx context.Context, name string, model 
 
 	model.ID = types.StringValue(name)
 	model.Name = types.StringValue(name)
-	diags.Append(applyInstanceToModel(ctx, instance, model)...)
+	diags.Append(applyInstanceToModel(ctx, instance, model, fromList)...)
 	if !strings.EqualFold(instance.State, "Unavailable") {
 		diags.Append(r.refreshAllocations(ctx, name, model)...)
 	}
@@ -706,7 +760,7 @@ func (r *instanceResource) getInstanceFromList(ctx context.Context, name string)
 	return nil, fmt.Errorf("instance %q not found in list", name)
 }
 
-func applyInstanceToModel(ctx context.Context, instance *models.Instance, model *instanceResourceModel) diag.Diagnostics {
+func applyInstanceToModel(ctx context.Context, instance *models.Instance, model *instanceResourceModel, fromList bool) diag.Diagnostics {
 	var diags diag.Diagnostics
 
 	model.State = types.StringValue(instance.State)
@@ -715,8 +769,10 @@ func applyInstanceToModel(ctx context.Context, instance *models.Instance, model 
 		return diags
 	}
 	model.Release = types.StringValue(instance.Release)
-	model.ImageRelease = types.StringValue(instance.ImageRelease)
-	model.SnapshotCount = types.Int64Value(int64(instance.SnapshotCount))
+	if !fromList {
+		model.ImageRelease = types.StringValue(instance.ImageRelease)
+		model.SnapshotCount = types.Int64Value(int64(instance.SnapshotCount))
+	}
 	model.LastUpdated = types.StringValue(instance.LastUpdated.UTC().Format(time.RFC3339))
 
 	if len(instance.IPv4) > 0 {
@@ -798,14 +854,7 @@ func expandNetworkAttachments(configs []networkConfigModel) []models.NetworkAtta
 func expandMounts(configs []mountConfigModel) []models.Mount {
 	result := make([]models.Mount, 0, len(configs))
 	for _, m := range configs {
-		if m.HostPath.ValueString() == "" || m.InstancePath.ValueString() == "" {
-			continue
-		}
-		result = append(result, models.Mount{
-			HostPath:     m.HostPath.ValueString(),
-			InstancePath: m.InstancePath.ValueString(),
-			ReadOnly:     m.ReadOnly.ValueBool(),
-		})
+		result = append(result, mountConfigToModel(m))
 	}
 	return result
 }
@@ -818,41 +867,19 @@ func mountConfigToModel(m mountConfigModel) models.Mount {
 	}
 }
 
-func diffMounts(plan, state []mountConfigModel) (toAdd, toRemove []mountConfigModel) {
-	planMap := mountConfigMap(plan)
-	stateMap := mountConfigMap(state)
-
-	for key, current := range stateMap {
-		desired, exists := planMap[key]
-		if !exists {
-			toRemove = append(toRemove, current)
-			continue
-		}
-		if current.ReadOnly.ValueBool() != desired.ReadOnly.ValueBool() {
-			toRemove = append(toRemove, current)
-			toAdd = append(toAdd, desired)
-		}
+func mountDifference(configs, exclude []mountConfigModel) []mountConfigModel {
+	seen := make(map[models.Mount]bool, len(exclude))
+	for _, c := range exclude {
+		seen[mountConfigToModel(c)] = true
 	}
-
-	for key, desired := range planMap {
-		if _, exists := stateMap[key]; !exists {
-			toAdd = append(toAdd, desired)
-		}
-	}
-
-	return
-}
-
-func mountConfigMap(configs []mountConfigModel) map[string]mountConfigModel {
-	result := make(map[string]mountConfigModel, len(configs))
+	var result []mountConfigModel
 	for _, c := range configs {
-		host := c.HostPath.ValueString()
-		instance := c.InstancePath.ValueString()
-		if host == "" || instance == "" {
+		m := mountConfigToModel(c)
+		if m.HostPath == "" || m.InstancePath == "" || seen[m] {
 			continue
 		}
-		key := host + "|" + instance
-		result[key] = c
+		seen[m] = true
+		result = append(result, c)
 	}
 	return result
 }
@@ -886,20 +913,21 @@ func valueOrDefaultInt(v types.Int64, def int) int {
 // Uses ListInstances (multipass list) which only queries the daemon and does
 // not require SSH — important because multipass info relies on SSH which may
 // be unavailable on a still-booting instance or one with custom cloud-init.
-func (r *instanceResource) waitForInstanceAfterTimeout(ctx context.Context, name string, timeout time.Duration) error {
-	deadline := time.Now().Add(timeout)
-	pollInterval := 5 * time.Second
-
-	for time.Now().Before(deadline) {
+func (r *instanceResource) waitForInstanceAfterTimeout(ctx context.Context, name string) (*models.Instance, error) {
+	var observed *models.Instance
+	for ctx.Err() == nil {
 		instances, err := r.client.ListInstances(ctx, true)
 		if err == nil {
+			// Retain the latest successful listing across transient query errors.
+			observed = nil
 			for _, inst := range instances {
 				if inst.Name == name {
+					observed = &inst
 					state := strings.ToLower(inst.State)
 					if state == "running" || state == "stopped" || state == "suspended" {
-						return nil
+						return observed, nil
 					}
-					// Instance exists but in transitional state, keep polling
+					break
 				}
 			}
 		}
@@ -907,12 +935,11 @@ func (r *instanceResource) waitForInstanceAfterTimeout(ctx context.Context, name
 
 		select {
 		case <-ctx.Done():
-			return ctx.Err()
-		case <-time.After(pollInterval):
+			return observed, ctx.Err()
+		case <-time.After(5 * time.Second):
 		}
 	}
-
-	return fmt.Errorf("instance %q did not become available within %s after launch timeout", name, timeout)
+	return observed, ctx.Err()
 }
 
 // waitForCloudInit runs `cloud-init status --wait` inside the instance,
@@ -989,13 +1016,14 @@ func isCloudInitSSHDisconnect(err error) bool {
 	if !errors.As(err, &cliErr) || !errors.As(err, &exitErr) || exitErr.ExitCode() != 255 {
 		return false
 	}
+	detail := cliErr.Diagnostic()
 	for _, prefix := range []string{
 		"exec failed: ssh connection failed: ",
 		"exec failed: [ssh client] channel creation failed: ",
 		"exec failed: [ssh client] could not obtain exit state: ",
 		"exec failed: [ssh proc] failed to open session channel: ",
 	} {
-		if strings.HasPrefix(cliErr.Stderr, prefix) && strings.Contains(cliErr.Stderr[len(prefix):], "Socket error:") {
+		if message, ok := strings.CutPrefix(detail, prefix); ok && strings.Contains(message, "Socket error:") {
 			return true
 		}
 	}
