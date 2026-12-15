@@ -135,17 +135,23 @@ Disk allocation growth does not guarantee the guest partition and filesystem hav
 
 ### Mounts and cloud-init
 
-Both `mounts.host_path` and `mounts.instance_path` must be non-empty. Each target must be unique after path normalization. For example, `/data` and `/data/` refer to the same target. On Multipass 1.17+, `project` and `/home/ubuntu/project` also refer to the same target.
+Both `mounts.host_path` and `mounts.instance_path` must be non-empty. Each target must be unique after path normalization. For example, `/data` and `/data/` refer to the same target. On Multipass 1.17+, `project` and `/home/ubuntu/project` also refer to the same target. Starting with daemon 1.17.1, `~/project` is another spelling of that path.
 
 Use forward slashes in `instance_path` for portability. The provider treats backslashes as separators for local Windows daemons and remote daemons reporting a `+win` version. On POSIX daemons a backslash can be part of a filename.
 
 For the default local daemon, the provider checks filesystem identity when mount source paths differ. This recognizes symlinked paths and distinguishes separate directories whose names differ only in case, including on Windows. With `server_address` or `MULTIPASS_SERVER_ADDRESS` set, use the canonical source path on the daemon host, including its exact capitalization. Remote source comparisons are case-sensitive even on a Windows client. Symlinks on the Terraform host may point elsewhere.
 
-When the mount configuration changes, the provider checks all configured targets and restores any missing mounts. A retry skips removals that already succeeded and reuses matching mounts. If a target belongs to another source, the update stops and leaves that mount intact. Other mounts, including the primary instance's automatic home mount, stay in place. The provider refuses to unmount a path containing a colon because the CLI can interpret it as a request to unmount every directory on the VM.
+When the mount configuration changes, the provider checks all configured targets and restores any missing mounts. A retry skips removals that already succeeded and reuses matching mounts. If a target belongs to another source, the update stops and leaves that mount intact. Other mounts, including the primary instance's automatic home mount, stay in place.
+
+The provider rejects colons in `instance_path`. Windows drive letters are valid in `host_path`. **Do not pass a legacy target containing a colon to `multipass umount`** because the CLI can interpret it as a request to unmount every directory on the VM. If you cannot remove just the affected definition, provision a separate VM with a colon-free target, copy the guest data, and verify all mounts before retiring the old VM.
+
+Before upgrading to 1.17.1 or later, check `multipass info` for relative mount keys such as `project`. Remove those blocks and apply on the original daemon, then add them back with absolute guest paths. Daemon 1.17.1 expands the argument to `umount` before lookup and cannot address a saved relative key individually. If already upgraded, Terraform retains that mount on removal failure. Use the same separate-VM migration if targeted removal is unavailable.
+
+Daemon 1.17.0 stored `~/project` as `/home/ubuntu/~/project`. After an upgrade, the provider recognizes this literal path for a matching existing mount. To configure both locations, use the absolute spellings `/home/ubuntu/~/project` and `/home/ubuntu/project`. If both paths are present and ownership is ambiguous, inspect them and resolve the ambiguity before retrying.
 
 If an upgrade leaves multiple daemon entries for the same target, resolve the ambiguity before managing that target. Duplicate entries for unrelated mounts do not block changes. When the daemon version is unknown, the provider retains recorded mounts and stops changes that depend on resolving a relative target or interpreting backslashes on a custom daemon. Check `multipass version` and retry.
 
-Multipass hides saved mount definitions while `local.privileged-mounts` is disabled. If the mount list is empty and the provider cannot confirm that mounts are enabled, mount changes stop and Terraform retains the recorded mounts.
+Multipass hides saved mount definitions while `local.privileged-mounts` is disabled. The provider checks an empty report again with mounts enabled. It also checks a fresh report after every unmount. If the target remains attached or the check fails, Terraform retains the recorded mount for a retry. If the zone is unavailable, re-enable it before retrying.
 
 After a mount or unmount command fails during an update, the provider allows up to 30 additional seconds to check the result, subject to request cancellation. It records confirmed changes so you can retry or revert the configuration. The original error is still reported.
 
