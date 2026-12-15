@@ -21,6 +21,8 @@ import (
 	"github.com/todoroff/terraform-provider-multipass/internal/multipasscli"
 )
 
+const testUploadMarker = "\n__MULTIPASS_UPLOAD__="
+
 // This fixture applies Multipass's basename rule to transfers into directories.
 type uploadOwnershipClient struct {
 	multipasscli.Client
@@ -34,13 +36,16 @@ func (c *uploadOwnershipClient) GetInstance(_ context.Context, name string) (*mo
 
 func (c *uploadOwnershipClient) ExecCapture(_ context.Context, _ string, args []string) ([]byte, error) {
 	c.calls = append(c.calls, args)
-	if reflect.DeepEqual(args, []string{"pwd", "-P"}) {
-		return []byte("/srv/guest user\n"), nil
+	if len(args) < 4 || args[0] != "sh" || args[1] != "-c" {
+		return nil, fmt.Errorf("unexpected upload probe %v", args)
 	}
-	if args[0] == "mktemp" {
+	if strings.HasSuffix(args[2], "pwd -P") {
+		return []byte("Starting vm" + testUploadMarker + "/srv/guest user\n"), nil
+	}
+	if strings.Contains(args[2], "mktemp -d") {
 		stage := strings.TrimSuffix(args[len(args)-1], "XXXXXXXXXX") + "fixture123"
 		c.paths[stage] = "directory"
-		return []byte(stage + "\n"), nil
+		return []byte("Starting vm" + testUploadMarker + stage + "\n"), nil
 	}
 	kind := "missing"
 	if value, ok := c.paths[args[len(args)-1]]; ok {
@@ -49,7 +54,7 @@ func (c *uploadOwnershipClient) ExecCapture(_ context.Context, _ string, args []
 			kind = value
 		}
 	}
-	return []byte(kind), nil
+	return []byte(testUploadMarker + kind), nil
 }
 func (c *uploadOwnershipClient) Transfer(_ context.Context, opts multipasscli.TransferOptions) error {
 	_, dest, _ := strings.Cut(opts.Destination, ":")
@@ -546,6 +551,32 @@ func TestUploadRelativeDirectoryImportPreservesGuestPath(t *testing.T) {
 	}
 }
 
+func TestUploadPathKindAfterStartup(t *testing.T) {
+	// Multipass 1.17.0 on Windows and 1.17.2 on Ubuntu wrote the spinner
+	// directly before the guest output, without a final newline.
+	const clearLine = "\x1b[2K\x1b[0A\x1b[0E"
+	const spin = "\b/\b-\b\\\b|"
+	for host, prefix := range map[string]string{
+		"windows": clearLine + "Starting vm  " + strings.Repeat(spin, 21) + "\b/\b-\b\\\b" + clearLine,
+		"ubuntu":  clearLine + "Starting vm  " + strings.Repeat(spin, 31) + "\b" + clearLine,
+	} {
+		for _, kind := range []string{"file", "directory", "missing"} {
+			t.Run(host+"/"+kind, func(t *testing.T) {
+				calls := 0
+				c := &testClient{execCapture: func(context.Context, string, []string) ([]byte, error) {
+					calls++
+					return []byte(prefix + testUploadMarker + kind), nil
+				}}
+				r := &fileUploadResource{client: c}
+				got, err := r.remotePathKind(context.Background(), "vm", "/shared/data")
+				if err != nil || got != kind || calls != 1 {
+					t.Fatalf("got %q, %v in %d calls", got, err, calls)
+				}
+			})
+		}
+	}
+}
+
 func TestUploadRefreshRetainsOwnershipOnInspectionFailure(t *testing.T) {
 	ctx := context.Background()
 	for _, tc := range []struct {
@@ -554,10 +585,14 @@ func TestUploadRefreshRetainsOwnershipOnInspectionFailure(t *testing.T) {
 		output    string
 		err       error
 	}{
-		{name: "file became directory", output: "directory"},
-		{name: "directory became file", directory: true, output: "file"},
-		{name: "unexpected output", output: "unknown"},
-		{name: "guest unreachable", err: errors.New("connection failed")},
+		{name: "file became directory", output: testUploadMarker + "directory"},
+		{name: "directory became file", directory: true, output: testUploadMarker + "file"},
+		{name: "unexpected output", output: testUploadMarker + "unknown"},
+		{name: "missing marker", output: "missing"},
+		{name: "empty result", output: testUploadMarker},
+		{name: "duplicate marker", output: testUploadMarker + "file" + testUploadMarker + "missing"},
+		{name: "trailing output", output: testUploadMarker + "missing\nextra"},
+		{name: "guest unreachable", output: testUploadMarker + "missing", err: errors.New("connection failed")},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			client := &testClient{execCapture: func(_ context.Context, _ string, args []string) ([]byte, error) {
