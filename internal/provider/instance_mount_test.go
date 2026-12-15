@@ -551,10 +551,12 @@ func TestMountUpdateRollbackAfterTimeout(t *testing.T) {
 				c := newMountUpdateClient(map[string]string{"/data": "/old", "/manual": "/other"})
 				c.failAfter, c.replyDelay = step, 2*time.Second
 				get := c.getInstance
-				reads := 0
+				recoveryRead := false
 				c.getInstance = func(ctx context.Context, name string) (*models.Instance, error) {
-					reads++
-					if reads == 2 {
+					// A successful unmount has its own verification before the
+					// replacement mount. Check the read after the failed command.
+					if !recoveryRead && len(c.calls) > 0 && strings.HasPrefix(c.calls[len(c.calls)-1], step+" ") {
+						recoveryRead = true
 						deadline, ok := ctx.Deadline()
 						if !ok || ctx.Err() != nil || time.Until(deadline) > 30*time.Second {
 							t.Fatalf("invalid recovery context: %v, %v", ctx.Err(), deadline)
@@ -573,6 +575,9 @@ func TestMountUpdateRollbackAfterTimeout(t *testing.T) {
 				r.Update(ctx, resource.UpdateRequest{State: state, Plan: tfsdk.Plan{Schema: s, Raw: resourceValue(s, values)}}, &failed)
 				if !failed.Diagnostics.HasError() || !strings.Contains(failed.Diagnostics.Errors()[0].Detail(), multipasscli.ErrTimeout.Error()) {
 					t.Fatalf("lost original error: %v", failed.Diagnostics)
+				}
+				if !recoveryRead {
+					t.Fatal("missing recovery read after timeout")
 				}
 				var partial instanceResourceModel
 				if d := failed.State.Get(ctx, &partial); d.HasError() {
