@@ -151,9 +151,11 @@ Daemon 1.17.0 stored `~/project` as `/home/ubuntu/~/project`. After an upgrade, 
 
 If an upgrade leaves multiple daemon entries for the same target, resolve the ambiguity before managing that target. Duplicate entries for unrelated mounts do not block changes. When the daemon version is unknown, the provider retains recorded mounts and stops changes that depend on resolving a relative target or interpreting backslashes on a custom daemon. Check `multipass version` and retry.
 
-Multipass hides saved mount definitions while `local.privileged-mounts` is disabled. The provider checks an empty report again with mounts enabled. It also checks a fresh report after every unmount. If the target remains attached or the check fails, Terraform retains the recorded mount for a retry. If the zone is unavailable, re-enable it before retrying.
+Multipass hides saved mount definitions while `local.privileged-mounts` is disabled. The provider checks an empty report again with mounts enabled. It also checks a fresh report after every unmount. If the zone is unavailable, re-enable it before retrying.
 
-After a mount or unmount command fails during an update, the provider allows up to 30 additional seconds to check the result, subject to request cancellation. It records confirmed changes so you can retry or revert the configuration. The original error is still reported.
+If a mount or unmount command fails after starting, the provider allows up to 30 additional seconds to check the result, subject to request cancellation. The same recovery check runs if the provider cannot read the mount report after a successful unmount. The update still reports the original error and records confirmed changes so you can retry or revert the configuration.
+
+If the target remains attached or the provider cannot confirm removal, Terraform retains the recorded mount. If verification keeps failing, check `multipass info` before reverting. Terraform can show no changes even when the mount is missing.
 
 After a launch timeout, the provider checks the recovered VM for configured mounts and attaches missing ones. If the mount list cannot be read or a target is already occupied by another source, creation reports an error and retains the VM for cleanup.
 

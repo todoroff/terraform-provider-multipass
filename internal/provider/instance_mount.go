@@ -203,10 +203,18 @@ func (r *instanceResource) dropMissingMounts(state *instanceResourceModel, attac
 	})
 }
 
-// A failed CLI call can already have changed the daemon. A retry may revert
-// the configuration, so record the actual outcome before returning the error.
+// A mount or unmount that never started cannot have changed the daemon.
 func (r *instanceResource) reconcileMountFailure(requestCtx context.Context, state *instanceResourceModel, addition *mountConfigModel, cause error) error {
-	if requestCtx.Err() != nil || errors.Is(cause, multipasscli.ErrNotStarted) {
+	if errors.Is(cause, multipasscli.ErrNotStarted) {
+		return cause
+	}
+	return r.reconcileMountState(requestCtx, state, addition, cause)
+}
+
+// A retry may revert the configuration. Record the confirmed outcome before
+// returning the original error, even if the update deadline has passed.
+func (r *instanceResource) reconcileMountState(requestCtx context.Context, state *instanceResourceModel, addition *mountConfigModel, cause error) error {
+	if requestCtx.Err() != nil {
 		return cause
 	}
 	ctx, cancel := context.WithTimeout(requestCtx, 30*time.Second)
@@ -276,7 +284,9 @@ func (r *instanceResource) applyMountChanges(requestCtx, ctx context.Context, st
 			// A zone outage can make the daemon skip umount but report success.
 			attached, err = r.inspectMounts(ctx, state, desired)
 			if err != nil {
-				return fmt.Errorf("confirming unmount of %q on %q: %w", existing.InstancePath, name, err)
+				// Even if the inspection never started, umount already ran.
+				cause := fmt.Errorf("confirming unmount of %q on %q: %w", existing.InstancePath, name, err)
+				return r.reconcileMountState(requestCtx, state, nil, cause)
 			}
 			if _, present := attached[target]; present {
 				return fmt.Errorf("mount target %q on %q is still attached after umount. Check the instance and retry", existing.InstancePath, name)
