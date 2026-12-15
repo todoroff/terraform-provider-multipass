@@ -449,6 +449,9 @@ func (r *fileUploadResource) Delete(ctx context.Context, req resource.DeleteRequ
 			// A deferred import whose exact path is gone has nothing to delete.
 			return
 		}
+		if r.uploadInstanceAbsent(ctx, instance) {
+			return
+		}
 		resp.Diagnostics.AddError("Unknown upload ownership", err.Error())
 		return
 	}
@@ -461,19 +464,24 @@ func (r *fileUploadResource) Delete(ctx context.Context, req resource.DeleteRequ
 	if state.Directory.ValueBool() {
 		flags = "-rf"
 	}
-	if err := r.client.Exec(ctx, instance, []string{"rm", flags, "--", dest}); err != nil {
-		// CLI error text can describe a missing command, not a missing VM.
-		if instances, listErr := r.client.ListInstances(ctx, true); listErr == nil {
-			found := false
-			for _, vm := range instances {
-				found = found || vm.Name == instance
-			}
-			if !found {
-				return
-			}
-		}
+	if err := r.client.Exec(ctx, instance, []string{"rm", flags, "--", dest}); err != nil && !r.uploadInstanceAbsent(ctx, instance) {
 		resp.Diagnostics.AddError("Failed to remove remote path", err.Error())
 	}
+}
+
+// A failed inspection or removal can mean a missing guest command. Only a
+// fresh daemon listing can confirm there's no instance left to clean up.
+func (r *fileUploadResource) uploadInstanceAbsent(ctx context.Context, instance string) bool {
+	instances, err := r.client.ListInstances(ctx, true)
+	if err != nil {
+		return false
+	}
+	for _, vm := range instances {
+		if vm.Name == instance {
+			return false
+		}
+	}
+	return true
 }
 
 func (r *fileUploadResource) ImportState(ctx context.Context, req resource.ImportStateRequest, resp *resource.ImportStateResponse) {
@@ -709,28 +717,55 @@ func (r *fileUploadResource) resolveUploadDestination(ctx context.Context, model
 		}
 		model.ResolvedDestination = types.StringValue(dest)
 	}
-	dest := guestpath.Clean(model.ResolvedDestination.ValueString())
-	if dest == "." || dest == "/" || dest == ".." {
+	dest := model.ResolvedDestination.ValueString()
+	if clean := guestpath.Clean(dest); clean == "." || clean == "/" || clean == ".." {
 		return false, fmt.Errorf("refusing ownership of broad destination %q", dest)
 	}
-	// The guest account and its home directory depend on the image.
-	if needsAbsoluteUploadPath(model) {
-		out, err := r.uploadMetadata(ctx, model.Instance.ValueString(), "pwd -P")
+	if model.Directory.ValueBool() || needsAbsoluteUploadPath(model) {
+		absolute, err := r.checkedUploadPath(ctx, model.Instance.ValueString(), dest, model.Directory.ValueBool())
 		if err != nil {
-			return false, fmt.Errorf("resolving guest working directory: %w", err)
-		}
-		root := strings.TrimSuffix(strings.TrimSuffix(out, "\n"), "\r")
-		if !guestpath.IsAbs(root) || strings.ContainsAny(root, "\x00\r\n") {
-			return false, fmt.Errorf("invalid guest working directory %q", root)
-		}
-		absolute := guestChildPath(root, model.ResolvedDestination.ValueString())
-		clean := guestpath.Clean(absolute)
-		if clean == "/" || clean == root || strings.HasPrefix(root, clean+"/") {
-			return false, fmt.Errorf("refusing ownership of broad destination %q", absolute)
+			return false, err
 		}
 		model.ResolvedDestination = types.StringValue(absolute)
 	}
 	return parentExists, nil
+}
+
+// Recheck recorded directories too: a symlink can change between applies.
+// Keep the original guest path for transfer and deletion. The physical path
+// is only for checking ownership, including when parents don't exist yet.
+func (r *fileUploadResource) checkedUploadPath(ctx context.Context, instance, dest string, directory bool) (string, error) {
+	script := "pwd -P"
+	if directory {
+		script += ` && realpath -m -- "$1"`
+	}
+	out, err := r.uploadMetadata(ctx, instance, script, dest)
+	if err != nil {
+		return "", fmt.Errorf("resolving guest upload path %q: %w", dest, err)
+	}
+	validPath := func(p string) bool {
+		return guestpath.IsAbs(p) && !strings.ContainsAny(p, "\x00\r\n") && guestpath.Clean(p) == p
+	}
+	root, physical, hasPath := strings.Cut(strings.TrimSuffix(out, "\n"), "\n")
+	root = strings.TrimSuffix(root, "\r")
+	if !validPath(root) || hasPath != directory {
+		return "", fmt.Errorf("invalid guest upload path response %q", out)
+	}
+	if !guestpath.IsAbs(dest) {
+		dest = guestChildPath(root, dest)
+	}
+	if directory {
+		physical = strings.TrimSuffix(physical, "\r")
+		if !validPath(physical) {
+			return "", fmt.Errorf("invalid physical upload directory %q", physical)
+		}
+	} else {
+		physical = guestpath.Clean(dest)
+	}
+	if physical == "/" || physical == root || strings.HasPrefix(root, physical+"/") {
+		return "", fmt.Errorf("refusing ownership of %q: the guest working directory and its ancestors are protected", dest)
+	}
+	return dest, nil
 }
 
 func (r *fileUploadResource) transferUpload(ctx context.Context, model *fileUploadResourceModel, requireMissing bool) (diags diag.Diagnostics) {
