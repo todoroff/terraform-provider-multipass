@@ -38,8 +38,9 @@ func (c *uploadOwnershipClient) ExecCapture(_ context.Context, _ string, args []
 		return []byte("/srv/guest user\n"), nil
 	}
 	if args[0] == "mktemp" {
-		c.paths["/tmp/multipass-upload.fixture"] = "directory"
-		return []byte("/tmp/multipass-upload.fixture\n"), nil
+		stage := strings.TrimSuffix(args[len(args)-1], "XXXXXXXXXX") + "fixture123"
+		c.paths[stage] = "directory"
+		return []byte(stage + "\n"), nil
 	}
 	kind := "missing"
 	if value, ok := c.paths[args[len(args)-1]]; ok {
@@ -78,6 +79,22 @@ func (c *uploadOwnershipClient) Transfer(_ context.Context, opts multipasscli.Tr
 func (c *uploadOwnershipClient) Exec(_ context.Context, _ string, args []string) error {
 	c.calls = append(c.calls, args)
 	switch args[0] {
+	case "mkdir":
+		// Parent directories are implicit in this fixture.
+		return nil
+	case "ln", "python3":
+		src, dest := args[len(args)-2], args[len(args)-1]
+		if _, exists := c.paths[dest]; exists {
+			return errors.New("destination already exists")
+		}
+		if _, exists := c.paths[src]; !exists {
+			return errors.New("missing staged payload")
+		}
+		for p, v := range c.paths {
+			if p == src || strings.HasPrefix(p, src+"/") {
+				c.paths[dest+strings.TrimPrefix(p, src)] = v
+			}
+		}
 	case "rm":
 		dest := args[len(args)-1]
 		if args[1] == "-f" && c.paths[dest] == "directory" {
