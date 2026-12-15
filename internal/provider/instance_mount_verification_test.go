@@ -4,7 +4,9 @@ import (
 	"context"
 	"errors"
 	"reflect"
+	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/hashicorp/terraform-plugin-framework/resource"
@@ -12,6 +14,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/types"
 	"github.com/hashicorp/terraform-plugin-go/tftypes"
 	"github.com/todoroff/terraform-provider-multipass/internal/models"
+	"github.com/todoroff/terraform-provider-multipass/internal/multipasscli"
 )
 
 func TestMountUpdateRechecksEmptyReport(t *testing.T) {
@@ -61,7 +64,7 @@ func (c *skippedUnmountClient) Unmount(_ context.Context, instance string, mount
 }
 
 func TestMountUpdateVerifiesUnmount(t *testing.T) {
-	for _, after := range []string{"still mounted", "zone unavailable", "info failed"} {
+	for _, after := range []string{"still mounted", "zone unavailable", "info failed", "info failed once"} {
 		t.Run(after, func(t *testing.T) {
 			ctx := context.Background()
 			c := newMountUpdateClient(map[string]string{"/data": "/host", "/manual": "/other"})
@@ -71,6 +74,9 @@ func TestMountUpdateVerifiesUnmount(t *testing.T) {
 					switch after {
 					case "zone unavailable":
 						return &models.Instance{Name: name, State: "Unavailable"}, nil
+					case "info failed once":
+						c.getInstance = get
+						fallthrough
 					case "info failed":
 						return nil, errors.New("info failed")
 					}
@@ -100,6 +106,61 @@ func TestMountUpdateVerifiesUnmount(t *testing.T) {
 				!reflect.DeepEqual(c.attached, map[string]string{"/manual": "/other"}) {
 				t.Fatalf("retry failed: calls=%v attached=%v state=%v diagnostics=%v", c.calls, c.attached, got.Mounts, retry.Diagnostics)
 			}
+		})
+	}
+}
+
+func TestMountUpdateRollbackAfterFailedConfirmation(t *testing.T) {
+	for _, cause := range []error{errors.New("info failed"), multipasscli.ErrNotStarted, multipasscli.ErrTimeout} {
+		t.Run(cause.Error(), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx := context.Background()
+				c := newMountUpdateClient(map[string]string{"/data": "/old", "/manual": "/other"})
+				get := c.getInstance
+				failedConfirmation := false
+				c.getInstance = func(ctx context.Context, name string) (*models.Instance, error) {
+					// The unmount succeeded. Fail only the first inspection after it.
+					if len(c.calls) > 0 && !failedConfirmation {
+						failedConfirmation = true
+						if cause == multipasscli.ErrTimeout {
+							<-ctx.Done()
+						}
+						return nil, cause
+					}
+					if ctx.Err() != nil {
+						return nil, ctx.Err()
+					}
+					return get(ctx, name)
+				}
+				r := &instanceResource{client: c, commandTimeout: time.Second}
+				s := resourceSchema(r)
+				typ := s.Type().TerraformType(ctx).(tftypes.Object).AttributeTypes["mounts"].(tftypes.List).ElementType
+				values := resizeValues()
+				values["mounts"] = []tftypes.Value{mountValue(typ, "/old", "/data")}
+				state := tfsdk.State{Schema: s, Raw: resourceValue(s, values)}
+				values["mounts"] = []tftypes.Value{mountValue(typ, "/new", "/data")}
+				plan := tfsdk.Plan{Schema: s, Raw: resourceValue(s, values)}
+				failed := resource.UpdateResponse{State: state}
+				r.Update(ctx, resource.UpdateRequest{State: state, Plan: plan}, &failed)
+				if !failed.Diagnostics.HasError() || !strings.Contains(failed.Diagnostics.Errors()[0].Detail(), cause.Error()) {
+					t.Fatalf("lost confirmation error: %v", failed.Diagnostics)
+				}
+				var partial instanceResourceModel
+				if failed.State.Get(ctx, &partial).HasError() || len(partial.Mounts) != 0 {
+					t.Fatalf("recorded a detached mount: %v", partial.Mounts)
+				}
+
+				// Reverting the configuration must remount /old after refresh.
+				read := resource.ReadResponse{State: failed.State}
+				r.Read(ctx, resource.ReadRequest{State: failed.State}, &read)
+				rollback := resource.UpdateResponse{State: read.State}
+				r.Update(ctx, resource.UpdateRequest{State: read.State, Plan: tfsdk.Plan{Schema: s, Raw: state.Raw}}, &rollback)
+				if read.Diagnostics.HasError() || rollback.Diagnostics.HasError() ||
+					!reflect.DeepEqual(c.calls, []string{"unmount vm:/data", "mount /old vm:/data"}) ||
+					!reflect.DeepEqual(c.attached, map[string]string{"/data": "/old", "/manual": "/other"}) {
+					t.Fatalf("rollback: calls=%v attached=%v diagnostics=%v %v", c.calls, c.attached, read.Diagnostics, rollback.Diagnostics)
+				}
+			})
 		})
 	}
 }
