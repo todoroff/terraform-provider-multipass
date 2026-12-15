@@ -66,6 +66,7 @@ Exactly one of `source` or `content` must be provided.
 
 * Updates re-run `multipass transfer` whenever `content_hash` changes, mirroring how Terraform provisioners behave during apply.
 * Inline `content` is sent through stdin. When targeting an existing directory, Multipass names this file `stream_output.dat`.
+* When uploading into an existing directory, the provider preserves guest paths that include symlinks and `..`. It skips redundant parent creation because Multipass can reject symlink components during that step.
 * Destroy removes only `resolved_destination`. File payloads use nonrecursive deletion; directory payloads own their complete directory tree. Deletion failures retain the resource in Terraform state. Legacy recursive uploads with unknown ownership retain their remote files with a warning.
 * Updates keep writing to the recorded path, even if the local source filename changes. Changing between a file and a directory requires explicit resource replacement. Existing directory uploads use private guest staging to merge contents into the same owned root.
 * Guest staging cleanup gets up to 30 additional seconds after an upload finishes, fails, or is canceled. Cleanup failures report the retained staging path without hiding the original transfer error.
@@ -109,6 +110,8 @@ If `/shared` was a directory, recreate it and refresh again. The provider can th
 For ambiguous paths, refresh warns and destroy retains both locations. If an update finds the guest-home path missing, it writes there and records the absolute path. If that path already exists, the update stops before writing. Inspect both locations, then choose an explicit absolute `destination` or move the conflicting file or directory aside. Changing `destination` replaces the upload resource.
 
 New relative imports resolve from the guest's default working directory. If the guest is stopped, refresh defers this check until the guest is running or an update resolves the path.
+
+If an update cannot find an imported path before its type has been determined, it stops without writing. Restore the original path and refresh, or refresh with the guest running to remove the missing import from state and review the new upload plan.
 
 **Directories without a recorded path.**
 
