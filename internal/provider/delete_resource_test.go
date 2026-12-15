@@ -79,6 +79,43 @@ func TestAliasUpdateRecreatesMissingAlias(t *testing.T) {
 	}
 }
 
+func TestUploadDeleteDirectoryInspectionFailure(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		instances []models.Instance
+		listErr   error
+		wantError bool
+	}{
+		{"missing guest command", []models.Instance{{Name: "vm"}}, nil, true},
+		{"unknown VM status", nil, errors.New("offline"), true},
+		{"absent VM", nil, nil, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := &fileUploadResource{client: &testClient{
+				execCapture: func(context.Context, string, []string) ([]byte, error) {
+					return nil, multipasscli.ErrNotFound
+				},
+				listInstances: func(context.Context, bool) ([]models.Instance, error) {
+					return tc.instances, tc.listErr
+				},
+				exec: func(context.Context, string, []string) error {
+					t.Fatal("attempted deletion without verifying the directory")
+					return nil
+				},
+			}}
+			s := resourceSchema(r)
+			state := tfsdk.State{Schema: s, Raw: resourceValue(s, map[string]any{
+				"id": "vm:/app", "instance": "vm", "destination": "/app", "resolved_destination": "/app", "directory": true,
+			})}
+			resp := resource.DeleteResponse{State: state}
+			r.Delete(context.Background(), resource.DeleteRequest{State: state}, &resp)
+			if resp.Diagnostics.HasError() != tc.wantError || tc.wantError && !resp.State.Raw.Equal(state.Raw) {
+				t.Fatalf("unexpected result on failed directory inspection: %v", resp.Diagnostics)
+			}
+		})
+	}
+}
+
 func TestUploadDeleteFailureKeepsResource(t *testing.T) {
 	for _, tc := range []struct {
 		name              string

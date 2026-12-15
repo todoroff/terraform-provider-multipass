@@ -26,12 +26,17 @@ const testUploadMarker = "\n__MULTIPASS_UPLOAD__="
 // This fixture applies Multipass's basename rule to transfers into directories.
 type uploadOwnershipClient struct {
 	multipasscli.Client
-	paths map[string]string
-	calls [][]string
+	paths    map[string]string
+	physical map[string]string
+	calls    [][]string
 }
 
 func (c *uploadOwnershipClient) GetInstance(_ context.Context, name string) (*models.Instance, error) {
 	return &models.Instance{Name: name, State: "Running"}, nil
+}
+
+func (c *uploadOwnershipClient) ListInstances(context.Context, bool) ([]models.Instance, error) {
+	return []models.Instance{{Name: "vm", State: "Running"}}, nil
 }
 
 func (c *uploadOwnershipClient) ExecCapture(_ context.Context, _ string, args []string) ([]byte, error) {
@@ -39,8 +44,20 @@ func (c *uploadOwnershipClient) ExecCapture(_ context.Context, _ string, args []
 	if len(args) < 4 || args[0] != "sh" || args[1] != "-c" {
 		return nil, fmt.Errorf("unexpected upload probe %v", args)
 	}
+	const home = "/srv/guest user"
+	if strings.Contains(args[2], "realpath") {
+		dest := args[len(args)-1]
+		physical, ok := c.physical[dest]
+		if !ok {
+			physical = path.Clean(dest)
+			if !path.IsAbs(dest) {
+				physical = path.Join(home, dest)
+			}
+		}
+		return []byte("Starting vm" + testUploadMarker + home + "\n" + physical + "\n"), nil
+	}
 	if strings.HasSuffix(args[2], "pwd -P") {
-		return []byte("Starting vm" + testUploadMarker + "/srv/guest user\n"), nil
+		return []byte("Starting vm" + testUploadMarker + home + "\n"), nil
 	}
 	if strings.Contains(args[2], "mktemp -d") {
 		stage := strings.TrimSuffix(args[len(args)-1], "XXXXXXXXXX") + "fixture123"
@@ -518,6 +535,85 @@ func TestUploadThroughSymlinkedDirectory(t *testing.T) {
 			if client.opts.Destination != "vm:"+tc.want || client.opts.Parents != tc.parents ||
 				model.ResolvedDestination.ValueString() != tc.want || client.paths["/srv/shared/payload"] != "unrelated" {
 				t.Fatalf("unexpected transfer: %+v, owned %s, paths %v", client.opts, model.ResolvedDestination, client.paths)
+			}
+		})
+	}
+}
+
+func TestUploadPhysicalDirectory(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("requires Linux guest commands")
+	}
+	parent := t.TempDir()
+	home := filepath.Join(parent, "guest home")
+	if err := os.Mkdir(home, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(home, filepath.Join(home, "alias")); err != nil {
+		t.Fatal(err)
+	}
+	// Execute only the provider's metadata probes, with a temporary guest home.
+	r := &fileUploadResource{client: &testClient{execCapture: func(ctx context.Context, _ string, args []string) ([]byte, error) {
+		cmd := exec.CommandContext(ctx, args[0], args[1:]...)
+		cmd.Dir = home
+		return cmd.Output()
+	}}}
+	for _, tc := range []struct {
+		name, destination, base, want string
+	}{
+		{"home through symlink", "alias/..", "guest home", ""},
+		{"ancestor", "alias/../..", filepath.Base(parent), ""},
+		{"absolute home", parent, "guest home", ""},
+		{"sibling", "alias/..", "sibling", home + "/alias/../sibling"},
+		{"child of home", home, "bundle", home + "/bundle"},
+		{"missing parents", "new/child", "bundle", home + "/new/child"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := fileUploadResourceModel{Instance: types.StringValue("vm"), Directory: types.BoolValue(true),
+				Destination: types.StringValue(tc.destination), Recursive: types.BoolValue(true)}
+			_, err := r.resolveUploadDestination(context.Background(), &m, tc.base, false)
+			if tc.want == "" {
+				if err == nil || !strings.Contains(err.Error(), "refusing ownership") {
+					t.Fatalf("expected ownership refusal, got %s, %v", m.ResolvedDestination, err)
+				}
+			} else if err != nil || m.ResolvedDestination.ValueString() != tc.want {
+				t.Fatalf("got %s, %v, want %q", m.ResolvedDestination, err, tc.want)
+			}
+		})
+	}
+}
+
+func TestUploadRechecksPhysicalDirectory(t *testing.T) {
+	ctx := context.Background()
+	const owned = "/shared/link/bundle"
+	for _, physical := range []string{"/srv/guest user", "/srv", "/", "", "relative", "/safe\nextra"} {
+		t.Run("physical="+physical, func(t *testing.T) {
+			client := &uploadOwnershipClient{
+				paths:    map[string]string{owned: "directory", owned + "/keep": "unrelated"},
+				physical: map[string]string{owned: physical},
+			}
+			r := &fileUploadResource{client: client, commandTimeout: time.Second}
+			s := resourceSchema(r)
+			source := t.TempDir()
+			state := tfsdk.State{Schema: s, Raw: resourceValue(s, map[string]any{
+				"id": "vm:" + owned, "instance": "vm", "destination": owned, "resolved_destination": owned,
+				"source": source, "directory": true, "recursive": true, "content_hash": "old",
+			})}
+			read := resource.ReadResponse{State: state}
+			r.Read(ctx, resource.ReadRequest{State: state}, &read)
+			if !read.Diagnostics.HasError() || !read.State.Raw.Equal(state.Raw) {
+				t.Errorf("refresh accepted an unsafe directory: %v", read.Diagnostics)
+			}
+			plan := planUploadUpdate(t, state, map[string]any{"instance": "vm", "destination": owned, "source": source, "recursive": true})
+			update := resource.UpdateResponse{State: state}
+			r.Update(ctx, resource.UpdateRequest{State: state, Plan: plan}, &update)
+			if !update.Diagnostics.HasError() || !update.State.Raw.Equal(state.Raw) || client.paths[owned+"/payload"] != "" {
+				t.Errorf("update accepted an unsafe directory: %v", update.Diagnostics)
+			}
+			del := resource.DeleteResponse{State: state}
+			r.Delete(ctx, resource.DeleteRequest{State: state}, &del)
+			if !del.Diagnostics.HasError() || !del.State.Raw.Equal(state.Raw) || client.paths[owned+"/keep"] != "unrelated" {
+				t.Errorf("destroy accepted an unsafe directory: %v", del.Diagnostics)
 			}
 		})
 	}
