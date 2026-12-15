@@ -767,35 +767,10 @@ func (r *fileUploadResource) transferUpload(ctx context.Context, model *fileUplo
 	} else {
 		opts.Sources = []string{src}
 	}
-	if directory && kind == "directory" {
-		// Transfer into a private staging directory, then merge contents at the exact owned root.
-		out, err := r.client.ExecCapture(ctx, instance, []string{"mktemp", "-d", "/tmp/multipass-upload.XXXXXXXXXX"})
-		if err != nil {
-			diags.AddError("Failed to stage upload", err.Error())
-			return
-		}
-		stage := strings.TrimSpace(string(out))
-		if !strings.HasPrefix(stage, "/tmp/multipass-upload.") || guestpath.Dir(stage) != "/tmp" {
-			diags.AddError("Invalid upload staging path", stage)
-			return
-		}
-		defer func() {
-			cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
-			defer cancel()
-			if err := r.client.Exec(cleanupCtx, instance, []string{"rm", "-rf", "--", stage}); err != nil {
-				diags.AddWarning("Failed to clean upload staging", fmt.Sprintf("Remove %q after checking the transfer: %v", stage, err))
-			}
-		}()
-		opts.Destination = instance + ":" + stage
-		if err := r.client.Transfer(ctx, opts); err != nil {
-			diags.AddError("Failed to transfer file", err.Error())
-			return
-		}
-		if err := r.client.Exec(ctx, instance, []string{"cp", "-a", "--", guestpath.Join(stage, base) + "/.", dest}); err != nil {
-			diags.AddError("Failed to install upload", err.Error())
-			return
-		}
-	} else if err := r.client.Transfer(ctx, opts); err != nil {
+	if requireMissing || directory && kind == "directory" {
+		return r.stageUpload(ctx, instance, dest, opts, requireMissing)
+	}
+	if err := r.client.Transfer(ctx, opts); err != nil {
 		diags.AddError("Failed to transfer file", err.Error())
 		return
 	}

@@ -79,6 +79,8 @@ When the guest is running, refresh checks the recorded `resolved_destination`. I
 
 Restoration requires the recorded path to remain absent. If the replacement image or another process has created a file or directory there, the update stops before writing. Inspect the guest and move the conflicting path aside or choose a different destination. While restoration is pending, you can destroy the resource or change its destination without disturbing the new contents, even if a directory replaced a file or vice versa.
 
+The provider stages a restoration in a private directory beside the destination. An interrupted transfer leaves the final path free for retry. The final install refuses to overwrite anything created during the transfer. Restoring a file requires `ln -T` and hard link support on the guest filesystem. Restoring a directory requires guest Python 3 with `ctypes` and Linux `renameat2` with `RENAME_NOREPLACE`. If the guest cannot perform the required operation, the update fails and leaves the destination alone.
+
 Refresh runs before Terraform replaces the VM. To repeat an upload in the same apply even when the VM name stays the same, add a [`replace_triggered_by`](https://developer.hashicorp.com/terraform/language/meta-arguments/lifecycle#replace_triggered_by) rule to the upload:
 
 ```hcl
