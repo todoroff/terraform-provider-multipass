@@ -199,8 +199,10 @@ func TestUploadRefreshDefersGuestChecksUntilRunning(t *testing.T) {
 	for _, status := range []string{"Stopped", "Suspended", "Unavailable", "Starting"} {
 		for _, kind := range []string{"legacy", "imported", "recorded"} {
 			t.Run(status+"/"+kind, func(t *testing.T) {
+				checkedInstance := false
 				c := &testClient{
 					getInstance: func(_ context.Context, name string) (*models.Instance, error) {
+						checkedInstance = true
 						return &models.Instance{Name: name, State: status}, nil
 					},
 					execCapture: func(context.Context, string, []string) ([]byte, error) {
@@ -211,9 +213,12 @@ func TestUploadRefreshDefersGuestChecksUntilRunning(t *testing.T) {
 				r := &fileUploadResource{client: c}
 				s := resourceSchema(r)
 				values := map[string]any{"id": "vm:/shared/file", "instance": "vm", "destination": "/shared/file", "source": "file"}
+				wantWarnings := 1
 				if kind == "recorded" {
 					values["resolved_destination"] = "/shared/file"
 					values["directory"] = false
+					values["content_hash"] = hashBytes([]byte("uploaded"))
+					wantWarnings = 0
 				}
 				state := tfsdk.State{Schema: s, Raw: resourceValue(s, values)}
 				if kind == "imported" {
@@ -226,11 +231,14 @@ func TestUploadRefreshDefersGuestChecksUntilRunning(t *testing.T) {
 				}
 				read := resource.ReadResponse{State: state}
 				r.Read(ctx, resource.ReadRequest{State: state}, &read)
+				if !checkedInstance {
+					t.Fatal("refresh skipped the instance power state check")
+				}
 				if read.Diagnostics.HasError() || !read.State.Raw.Equal(state.Raw) {
 					t.Fatalf("refresh altered ownership: %s %v", read.State.Raw, read.Diagnostics)
 				}
-				if kind != "recorded" && read.Diagnostics.WarningsCount() != 1 {
-					t.Fatalf("expected a deferred ownership warning, got %v", read.Diagnostics)
+				if read.Diagnostics.WarningsCount() != wantWarnings {
+					t.Fatalf("unexpected deferred ownership warnings: %v", read.Diagnostics)
 				}
 			})
 		}
@@ -440,6 +448,54 @@ func TestUploadRestoresOriginalChildAfterSourceRename(t *testing.T) {
 			r.Delete(ctx, resource.DeleteRequest{State: update.State}, &del)
 			if del.Diagnostics.HasError() || paths["/shared/old"] != "" || paths["/shared/new"+child] != "unrelated" {
 				t.Fatalf("wrong path deleted: %v %v", paths, del.Diagnostics)
+			}
+		})
+	}
+}
+
+type uploadTransferRecorder struct {
+	*uploadOwnershipClient
+	opts multipasscli.TransferOptions
+}
+
+func (c *uploadTransferRecorder) Transfer(ctx context.Context, opts multipasscli.TransferOptions) error {
+	c.opts = opts
+	return c.uploadOwnershipClient.Transfer(ctx, opts)
+}
+
+func TestUploadThroughSymlinkedDirectory(t *testing.T) {
+	// A symlink before ".." may refer to a different tree than a cleaned path.
+	// Multipass --parents rejects symlink components even when the parent exists.
+	const shared = "/srv/link/../shared"
+	for _, tc := range []struct {
+		name, destination, want string
+		directory, parents      bool
+	}{
+		{name: "file", destination: shared, want: shared + "/payload"},
+		{name: "directory", destination: shared + "/", want: shared + "/payload", directory: true},
+		{name: "missing parent", destination: "/new/payload", want: "/new/payload", parents: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client := &uploadTransferRecorder{uploadOwnershipClient: &uploadOwnershipClient{paths: map[string]string{
+				shared: "directory", shared + "/": "directory", "/srv/shared/payload": "unrelated",
+			}}}
+			r := &fileUploadResource{client: client}
+			src := filepath.Join(t.TempDir(), "payload")
+			if tc.directory {
+				if err := os.Mkdir(src, 0o700); err != nil {
+					t.Fatal(err)
+				}
+			} else if err := os.WriteFile(src, []byte("new"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			model := fileUploadResourceModel{Instance: types.StringValue("vm"), Source: types.StringValue(src),
+				Destination: types.StringValue(tc.destination), Recursive: types.BoolValue(tc.directory), CreateParents: types.BoolValue(true)}
+			if d := r.transferUpload(context.Background(), &model, false); d.HasError() {
+				t.Fatal(d)
+			}
+			if client.opts.Destination != "vm:"+tc.want || client.opts.Parents != tc.parents ||
+				model.ResolvedDestination.ValueString() != tc.want || client.paths["/srv/shared/payload"] != "unrelated" {
+				t.Fatalf("unexpected transfer: %+v, owned %s, paths %v", client.opts, model.ResolvedDestination, client.paths)
 			}
 		})
 	}

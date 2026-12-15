@@ -546,6 +546,54 @@ func TestNewRelativeFileImport(t *testing.T) {
 	}
 }
 
+func TestMissingDeferredUploadImport(t *testing.T) {
+	ctx := context.Background()
+	for _, mode := range []string{"directory", "inline", "pre-2.2 directory"} {
+		t.Run(mode, func(t *testing.T) {
+			client := &uploadOwnershipClient{paths: map[string]string{}}
+			r := &fileUploadResource{client: &stoppedUploadClient{client}, commandTimeout: time.Second}
+			s := resourceSchema(r)
+			values := map[string]any{"id": "vm:/srv/app", "instance": "vm", "destination": "/srv/app"}
+			if mode != "pre-2.2 directory" {
+				values["resolved_destination"] = "/srv/app"
+			}
+			state := tfsdk.State{Schema: s, Raw: resourceValue(s, values)}
+			read := resource.ReadResponse{State: state}
+			r.Read(ctx, resource.ReadRequest{State: state}, &read)
+			if read.Diagnostics.HasError() || !read.State.Raw.Equal(state.Raw) || len(client.calls) != 0 {
+				t.Fatalf("expected deferred ownership check: %v %v", client.calls, read.Diagnostics)
+			}
+
+			inputs := map[string]any{"instance": "vm", "destination": "/srv/app"}
+			if mode == "inline" {
+				inputs["content"] = "new"
+			} else {
+				inputs["source"], inputs["recursive"] = t.TempDir(), true
+			}
+			plan := planUploadUpdate(t, read.State, inputs)
+			r.client = client
+			update := resource.UpdateResponse{State: read.State}
+			r.Update(ctx, resource.UpdateRequest{State: read.State, Plan: plan}, &update)
+			if update.Diagnostics.ErrorsCount() != 1 || update.Diagnostics.Errors()[0].Summary() != "Unknown upload ownership" ||
+				!update.State.Raw.Equal(state.Raw) || len(client.paths) != 0 {
+				t.Fatalf("guessed the missing import type: %v %v %s", client.paths, update.Diagnostics, update.State.Raw)
+			}
+
+			// A missing import has no previous payload to restore or remove.
+			del := resource.DeleteResponse{State: state}
+			r.Delete(ctx, resource.DeleteRequest{State: state}, &del)
+			if del.Diagnostics.HasError() || client.calls[len(client.calls)-1][0] == "rm" {
+				t.Fatalf("destroy acted on the missing import: %v %v", client.calls, del.Diagnostics)
+			}
+			read = resource.ReadResponse{State: state}
+			r.Read(ctx, resource.ReadRequest{State: state}, &read)
+			if read.Diagnostics.HasError() || !read.State.Raw.IsNull() {
+				t.Fatalf("refresh retained a missing import: %v %s", read.Diagnostics, read.State.Raw)
+			}
+		})
+	}
+}
+
 func TestTransferredRelativeFileRemainsOwned(t *testing.T) {
 	ctx := context.Background()
 	client := &uploadOwnershipClient{paths: map[string]string{"config": "original"}}
