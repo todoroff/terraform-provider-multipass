@@ -36,12 +36,12 @@ func (r *fileUploadResource) stageUpload(ctx context.Context, instance, dest str
 		}
 		prefix = parent + ".multipass-upload."
 	}
-	out, err := r.client.ExecCapture(ctx, instance, []string{"mktemp", "-d", "--", prefix + "XXXXXXXXXX"})
+	out, err := r.uploadMetadata(ctx, instance, `mktemp -d -- "$1"`, prefix+"XXXXXXXXXX")
 	if err != nil {
 		diags.AddError("Failed to stage upload", err.Error())
 		return
 	}
-	stage := strings.TrimSuffix(strings.TrimSuffix(string(out), "\n"), "\r")
+	stage := strings.TrimSuffix(strings.TrimSuffix(out, "\n"), "\r")
 	suffix, ok := strings.CutPrefix(stage, prefix)
 	if !ok || !uploadStageSuffix.MatchString(suffix) {
 		diags.AddError("Invalid upload staging path", stage)

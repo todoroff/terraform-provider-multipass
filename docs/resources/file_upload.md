@@ -64,6 +64,7 @@ Exactly one of `source` or `content` must be provided.
 
 ## Behavior & Notes
 
+* Creating or updating an upload can start a stopped instance. The upload continues in the same apply once the guest is ready. Refresh defers guest path checks while the instance is stopped.
 * Updates re-run `multipass transfer` whenever `content_hash` changes, mirroring how Terraform provisioners behave during apply.
 * Inline `content` is sent through stdin. When targeting an existing directory, Multipass names this file `stream_output.dat`.
 * When uploading into an existing directory, the provider preserves guest paths that include symlinks and `..`. It skips redundant parent creation because Multipass can reject symlink components during that step.

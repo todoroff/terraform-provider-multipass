@@ -546,6 +546,23 @@ func (r *fileUploadResource) prepareLocalSource(model *fileUploadResourceModel) 
 	return "", nil, diags
 }
 
+// Multipass exec can print startup progress on stdout before the guest runs.
+// Mark only upload metadata. Paths are positional arguments to the fixed script.
+func (r *fileUploadResource) uploadMetadata(ctx context.Context, instance, script string, args ...string) (string, error) {
+	const marker = "\n__MULTIPASS_UPLOAD__="
+	const header = "printf \"" + marker + "\" || exit 1\n"
+	command := []string{"sh", "-c", header + script, "sh"}
+	out, err := r.client.ExecCapture(ctx, instance, append(command, args...))
+	if err != nil {
+		return "", err
+	}
+	_, result, ok := strings.Cut(string(out), marker)
+	if !ok || result == "" || strings.Contains(result, marker) {
+		return "", errors.New("missing or ambiguous guest upload metadata")
+	}
+	return result, nil
+}
+
 func (r *fileUploadResource) remotePathKind(ctx context.Context, instance, dest string) (string, error) {
 	// A negative existence test can also mean the guest user cannot search
 	// an ancestor. Require access to the nearest existing parent before
@@ -566,11 +583,10 @@ else
     [ -d "$parent" ] && [ -x "$parent" ] || exit 1
     printf missing
 fi`
-	out, err := r.client.ExecCapture(ctx, instance, []string{"sh", "-c", inspect, "sh", dest})
+	kind, err := r.uploadMetadata(ctx, instance, inspect, dest)
 	if err != nil {
 		return "", err
 	}
-	kind := string(out)
 	switch kind {
 	case "directory", "file", "missing":
 		return kind, nil
@@ -699,11 +715,11 @@ func (r *fileUploadResource) resolveUploadDestination(ctx context.Context, model
 	}
 	// The guest account and its home directory depend on the image.
 	if needsAbsoluteUploadPath(model) {
-		out, err := r.client.ExecCapture(ctx, model.Instance.ValueString(), []string{"pwd", "-P"})
+		out, err := r.uploadMetadata(ctx, model.Instance.ValueString(), "pwd -P")
 		if err != nil {
 			return false, fmt.Errorf("resolving guest working directory: %w", err)
 		}
-		root := strings.TrimSuffix(strings.TrimSuffix(string(out), "\n"), "\r")
+		root := strings.TrimSuffix(strings.TrimSuffix(out, "\n"), "\r")
 		if !guestpath.IsAbs(root) || strings.ContainsAny(root, "\x00\r\n") {
 			return false, fmt.Errorf("invalid guest working directory %q", root)
 		}
