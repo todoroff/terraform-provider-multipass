@@ -289,7 +289,7 @@ If soft-deleted outside Terraform, set `auto_recover = true` to automatically re
 - [multi-distro/](examples/multi-distro/main.tf) — Debian and Fedora (1.17+).
 
 See [`examples/`](examples/) for complete working configurations:
-- `basic/` — minimal instance + alias
+- `basic/` — one Ubuntu LTS instance with no host-specific configuration
 - `dev-lab/` — multi-tier lab (DB/API/Web) with dependency ordering
 - `bridged-workstation/` — bridged networking, host mounts, primary instance
 - `cloud-init-lab/` — cloud-init from file and template

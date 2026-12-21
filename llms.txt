@@ -27,7 +27,7 @@ Provider configuration accepts: `multipass_path` (default: `"multipass"` from PA
 - [Availability zones](https://raw.githubusercontent.com/todoroff/terraform-provider-multipass/master/examples/availability-zones/main.tf): Explicit placement in a fixed set of zones.
 - [Multiple distributions](https://raw.githubusercontent.com/todoroff/terraform-provider-multipass/master/examples/multi-distro/main.tf): Debian and Fedora using the existing image argument.
 - [Remote hosts](https://raw.githubusercontent.com/todoroff/terraform-provider-multipass/master/examples/remote-hosts/main.tf): Two provider aliases targeting different remote daemons.
-- [Basic](https://raw.githubusercontent.com/todoroff/terraform-provider-multipass/master/examples/basic/main.tf): Minimal instance with an alias.
+- [Basic](https://raw.githubusercontent.com/todoroff/terraform-provider-multipass/master/examples/basic/main.tf): One Ubuntu LTS instance with no host-specific configuration.
 - [Dev Lab](https://raw.githubusercontent.com/todoroff/terraform-provider-multipass/master/examples/dev-lab/main.tf): Multi-tier lab (DB/API/Web) with dependency ordering and shared locals.
 - [Bridged Workstation](https://raw.githubusercontent.com/todoroff/terraform-provider-multipass/master/examples/bridged-workstation/main.tf): Bridged networking, host mounts, and primary instance.
 - [Cloud-Init Lab](https://raw.githubusercontent.com/todoroff/terraform-provider-multipass/master/examples/cloud-init-lab/main.tf): Cloud-init from file and templatefile().
