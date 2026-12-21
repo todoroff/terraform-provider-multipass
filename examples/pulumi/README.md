@@ -2,7 +2,7 @@
 
 Use [TypeScript](typescript/) or [Python](python/) to create a VM, host shell alias, and uploaded greeting file through Pulumi's Terraform bridge. Both examples query LTS images and export the VM's name and IPv4 addresses.
 
-Prerequisites: Multipass 1.13+, Pulumi CLI 3.266.0, and Node.js 22+ or Python 3.10+ with pip/venv. `Pulumi.yaml` pins bridge 1.4.0 and provider 2.0.0.
+Install Multipass 1.13+, Pulumi CLI 3.266.0, and either Node.js 22+ or Python 3.10+ with pip and venv. Both examples pin the Terraform bridge to 1.4.0 and the Multipass provider to 2.4.0 in `Pulumi.yaml`.
 
 ```sh
 cd typescript
