@@ -10,4 +10,4 @@ packages:
     version: 1.4.0
     parameters:
       - registry.terraform.io/todoroff/multipass
-      - 2.0.0
+      - 2.4.0

@@ -1,43 +1,31 @@
-# Examples Overview
+# Multipass examples
 
-This provider ships with progressively complex Terraform examples. Each scenario highlights different Multipass capabilities so you can mix-and-match patterns in your own projects.
+Start with the [quick start](../README.md#quick-start). Its [basic configuration](basic/main.tf) creates one Ubuntu LTS VM named `dev-box` using the default network. It needs no host paths or interface names.
 
-Multipass 1.17 examples: [availability zones](availability-zones/main.tf) places VMs in a fixed set of zones; [multiple distributions](multi-distro/main.tf) launches Debian and Fedora. Zone support requires a provider build containing this feature. See the [1.17 guide](../docs/guides/multipass-1.17.md).
+**Already applied the earlier basic example?** It included a `Wi-Fi` network and a `dev-shell` alias. Applying this version to that state would replace the VM and remove the alias. Keep the original configuration if you need to preserve that VM.
 
-## 1. `basic/`
-Minimal single instance showing required provider configuration and a simple alias. Good starting point for smoke tests.
+For each Terraform example, work in its own directory. Run `terraform init`, review the changes with `terraform plan`, then use `terraform apply` to create the resources. For OpenTofu, use `tofu` in place of `terraform` in those commands.
 
-## 2. `dev-lab/`
-Multi-instance development lab:
-- `multipass_instance` resources for `db`, `api`, and `web` tiers with different sizing.
-- Shared defaults via locals, plus dependency ordering using `depends_on`.
-- `multipass_alias` shortcuts (e.g., `dev-shell`, `db-shell`).
-- Data source usage (`multipass_images`) to pin a specific release.
+## Choose a configuration
 
-## 3. `bridged-workstation/`
-Focuses on networking and host integration:
-- Uses `multipass_networks` data to select a real bridge-able NIC.
-- Configures multiple networks per instance (Wi-Fi + Ethernet) and a host mount for source code.
-- Demonstrates `multipass_alias` with `working_directory` for ergonomic host commands.
+| Example | What it demonstrates | Before you apply |
+| --- | --- | --- |
+| [Basic](basic/main.tf) | One VM with explicit CPU, memory and disk settings. | Check that `dev-box` is free on the selected daemon. |
+| [Development lab](dev-lab/main.tf) | Launch DB, API and web VMs in order, create shell aliases and output the IP addresses. | The aliases assume `/workspace` exists on the API VM and PostgreSQL is installed on the DB VM. Provision these separately. |
+| [Cloud-init](cloud-init-lab/main.tf) | Configure two VMs using a [YAML file](cloud-init-lab/cloud-init.yaml) and a [template](cloud-init-lab/cloud-init.tpl). | Set the host directory and replace or remove the placeholder SSH key in the YAML file. |
+| [File transfers](file-provisioner/) | Upload a script, inline configuration and an application directory, then download copies to the host. | Reserve `downloads/` for the example. Destroy removes the managed copies. |
+| [Bridged workstation](bridged-workstation/main.tf) | Attach two networks, mount a workspace and set a primary instance. | Adjust both interface names and the workspace path. This changes the local CLI's primary instance. |
+| [Static IP](static-ip/main.tf) | Configure an extra interface through Netplan and cloud-init. | Set the host interface, MAC address and a free IP address on your subnet. |
+| [Remote hosts](remote-hosts/main.tf) | Create a VM on each of two daemons using provider aliases. | [Configure trust and authentication](../docs/guides/remote-hosts.md) and supply both daemon addresses. |
+| [Availability zones](availability-zones/main.tf) | Place three VMs in a fixed set of zones. | Use [Multipass CLI and daemon 1.17+](../docs/guides/multipass-1.17.md) and choose available zone names. |
+| [Multiple distributions](multi-distro/main.tf) | Launch Debian and Fedora VMs and wait for cloud-init. | Use [Multipass 1.17+](../docs/guides/multipass-1.17.md). |
 
-## 4. `cloud-init-lab/`
-Showcases cloud-init automation:
-- External `cloud-init` YAML file installs packages, users, and services.
-- Combines mounts, aliases, and outputs capturing instance IPs.
-- Illustrates per-instance metadata adoption (tags via Terraform locals and outputs).
+The [snapshot configuration](snapshot-test/main.tf) is for schema validation. A normal apply launches a running VM, but [taking a snapshot](../docs/resources/snapshot.md) requires a stopped VM.
 
-## 5. `file-provisioner/`
-Provisioner-style workflow using the native `multipass_file_upload` and `multipass_file_download` resources:
-- Uploads a shell script from disk, an inline `.env` file, and an entire directory tree.
-- Downloads those same artifacts back onto the host, showcasing directory recursion and `triggers`.
-- Ideal starting point if you're replacing Terraform's `file` provisioner (or `null_resource` download hacks).
+## Clean up
 
-Each Terraform scenario above contains a `main.tf` (and supporting files where needed). Run `terraform init` (or `tofu init`) inside its directory and the published provider will be installed automatically.
+Run `terraform destroy` or `tofu destroy` from the same directory with the same CLI and daemon you used to create the resources. Check the plan before confirming. This permanently deletes the managed VMs and their data.
 
-## 6. `pulumi/`
+## Pulumi
 
-[TypeScript and Python examples](pulumi/) use Pulumi's Terraform bridge with pinned provider versions. They demonstrate VM creation, cloud-init, optional mounts/networks, an alias, an output-dependent upload, and image queries. Run `pulumi install` inside the language directory. See the [Pulumi guide](../docs/guides/pulumi.md) for setup and lifecycle details.
-
-## 7. `remote-hosts/`
-
-[Two remote hosts](remote-hosts/main.tf) selected through separate provider aliases. Each host gets an instance and an instance data source. Set both daemon addresses and authenticate the local CLI user with each daemon before applying; see the [remote-host guide](../docs/guides/remote-hosts.md).
+The [TypeScript and Python examples](pulumi/) use Pulumi's Terraform bridge. Follow the [Pulumi guide](../docs/guides/pulumi.md) for SDK generation, previews, deployment and cleanup.

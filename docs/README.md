@@ -1,18 +1,10 @@
 # Multipass Terraform Provider
 
-The Multipass provider lets you manage Canonical Multipass instances, aliases, and supporting metadata using Terraform. It uses the Multipass CLI under the hood and requires the CLI to be available on the host running Terraform.
+Follow the [quick start](../README.md#quick-start) to launch a VM using Terraform or OpenTofu. The provider runs the Multipass CLI on the same machine as your infrastructure tool.
 
 ## Configuration
 
-Pulumi users can use the [Terraform bridge guide](guides/pulumi.md) and [TypeScript/Python examples](../examples/pulumi/).
-
-```hcl
-provider "multipass" {
-  multipass_path  = "/usr/bin/multipass" # optional
-  command_timeout = 180                  # optional, seconds
-  default_image   = "lts"                # optional
-}
-```
+See the [provider configuration reference](index.md) for CLI discovery, timeouts, image defaults and daemon selection. For Pulumi, see the [Terraform bridge guide](guides/pulumi.md) and [TypeScript and Python examples](../examples/pulumi/).
 
 Use `server_address = "host:50051"` to select a remote daemon. The [remote-host guide](guides/remote-hosts.md) covers authentication, multiple provider aliases, and network requirements. Omitting the address preserves `MULTIPASS_SERVER_ADDRESS` and the CLI's local default behavior.
 
@@ -36,12 +28,4 @@ Use `server_address = "host:50051"` to select a remote daemon. The [remote-host 
 
 See the [1.17 guide](guides/multipass-1.17.md), [zone example](../examples/availability-zones/main.tf), and [Debian/Fedora example](../examples/multi-distro/main.tf).
 
-Ready-made Terraform configurations live under `examples/`. Start with `basic/`, then explore:
-
-- `dev-lab/` – multi-tier environment (db/api/web) with aliases and outputs.
-- `bridged-workstation/` – bridged networking + host mounts.
-- `cloud-init-lab/` – provisioning via cloud-init YAML with multiple instances.
-
-Each scenario contains inline comments explaining how to run it; simply run `terraform init` within the example directory to pull the published provider.
-
-Refer to the README for development instructions and examples.
+Browse [all examples and their setup requirements](../examples/README.md). For local builds, tests and documentation checks, see [Contributing](../CONTRIBUTING.md).

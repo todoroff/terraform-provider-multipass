@@ -10,7 +10,7 @@ Use this provider through Pulumi's [Any Terraform Provider](https://www.pulumi.c
 ## Prerequisites
 
 - Multipass 1.13+ and access to its daemon on the machine running Pulumi.
-- Pulumi CLI. The examples and compatibility workflow use **3.266.0**, with the **1.4.0** Terraform bridge and **2.0.0** Multipass provider.
+- Pulumi CLI. The examples use CLI **3.266.0**, Terraform bridge **1.4.0** and Multipass provider **2.4.0**. The [compatibility workflow](#compatibility-checks) substitutes a build of the current checkout for the published provider.
 - Node.js 22+ for TypeScript, or Python 3.10+ with pip and venv for Python.
 
 Terraform/OpenTofu and Go are not needed to use the published provider. Go at the version required by `go.mod` is needed to build local changes.
@@ -40,7 +40,7 @@ packages:
     version: 1.4.0
     parameters:
       - registry.terraform.io/todoroff/multipass
-      - 2.0.0
+      - 2.4.0
 ```
 
 `version` selects the Pulumi bridge; the last parameter selects this Terraform provider. The explicit Terraform registry address avoids depending on an OpenTofu registry mirror.
@@ -48,7 +48,7 @@ packages:
 For an existing Pulumi project, add the same package with:
 
 ```sh
-pulumi package add terraform-provider@1.4.0 registry.terraform.io/todoroff/multipass 2.0.0
+pulumi package add terraform-provider@1.4.0 registry.terraform.io/todoroff/multipass 2.4.0
 pulumi install
 ```
 
@@ -78,12 +78,13 @@ Omit `multipassPath` to use PATH discovery. The provider's configurable fields a
 | Terraform | TypeScript / YAML | Python | Default |
 | --- | --- | --- | --- |
 | `multipass_path` | `multipassPath` | `multipass_path` | `multipass` on PATH |
+| `server_address` | `serverAddress` | `server_address` | `MULTIPASS_SERVER_ADDRESS`, then the local daemon |
 | `command_timeout` | `commandTimeout` | `command_timeout` | 600 seconds |
 | `default_image` | `defaultImage` | `default_image` | `lts` at instance creation |
 
-If your program uses the default provider instead of an explicit `Provider`, use `multipass:multipassPath`, `multipass:commandTimeout`, and `multipass:defaultImage` as stack configuration keys. The checked-in examples read the project keys shown above for their explicit provider.
+For the default provider, the stack configuration keys are `multipass:multipassPath`, `multipass:serverAddress`, `multipass:commandTimeout` and `multipass:defaultImage`. The examples use an explicit `Provider` and read only the project keys shown above.
 
-The CLI, mounts, cloud-init files, upload sources, and download destinations all belong to the machine executing Pulumi. A CI runner needs access to the intended Multipass daemon and host paths.
+The CLI, cloud-init files, upload sources and download destinations are local to the machine running Pulumi. For a remote daemon, set `serverAddress` (`server_address` in Python) on the provider and follow the [remote-host guide](remote-hosts.md) for authentication, guest connectivity and mount paths.
 
 ## Schema mapping
 
@@ -103,6 +104,7 @@ The bridge converts snake_case property names to camelCase in TypeScript and YAM
 | `multipass_networks` | `getNetworks` / `getNetworksOutput` | `get_networks` / `get_networks_output` |
 | `multipass_instance` | `getInstance` / `getInstanceOutput` | `get_instance` / `get_instance_output` |
 | `multipass_snapshots` | `getSnapshots` / `getSnapshotsOutput` | `get_snapshots` / `get_snapshots_output` |
+| [`multipass_zones`](multipass-1.17.md) (CLI and daemon 1.17+) | `getZones` / `getZonesOutput` | `get_zones` / `get_zones_output` |
 
 Use the Output variants when passing resource outputs, so dependencies and unknown values flow through preview correctly. Pass your explicit provider to invokes as well as resources.
 
@@ -129,7 +131,8 @@ In Python, use `InstanceNetworkArgs`, `InstanceMountArgs`, and `InstanceTimeouts
 - **Resize policy:** `resizePolicy: "in_place"` / `resize_policy="in_place"` is the default. The literal is `in_place`, including the underscore. CPU and memory changes and disk growth update the VM; shrinking a disk fails before mutation. `"replace"` requests recreation for allocation changes. See the [instance resizing guide](../resources/instance.md#resizing).
 - **Cloud-init:** `cloudInit` and `cloudInitFile` are mutually exclusive and force replacement when changed. Set `waitForCloudInit` when uploads or other resources depend on provisioning. A reference to `vm.name` then orders them after creation finishes.
 - **Timeouts:** provider `commandTimeout` and resource `timeouts` control CLI operations. Pulumi's `customTimeouts` controls the outer resource operation. Allow time for recovery: launch can poll for up to five additional minutes, and resize recovery can use up to 60 additional seconds.
-- **Files and secrets:** `source` takes a local path, not a Pulumi `FileAsset`; `content` takes a string or Output. Inline cloud-init and upload content carry secret annotations in the generated schema. Use `config.requireSecret()` / `config.require_secret()` for secret configuration values. Removing a file upload deletes its remote destination; removing a download deletes its owned local path.
+- **File uploads** accept a local path in `source` or a string or Output in `content`. For a Pulumi `FileAsset`, supply its path. Removing an [upload](../resources/file_upload.md) deletes its recorded path in the VM. Removing a [download](../resources/file_download.md) deletes its recorded path on the host. Use dedicated directories for recursive transfers.
+- **Secret values** in configuration should use `config.requireSecret()` or `config.require_secret()`. The generated schema marks inline cloud-init and upload content as secrets.
 - **Snapshots:** the instance must already be stopped. `dependsOn` orders operations but does not stop a VM; there is no desired power-state argument on `Instance`.
 
 ## Import existing resources

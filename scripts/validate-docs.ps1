@@ -8,6 +8,17 @@ $repoRoot = Split-Path -Parent $PSScriptRoot
 $terraformCommand = (Get-Command $TerraformPath -CommandType Application -ErrorAction Stop).Source
 $utf8 = New-Object System.Text.UTF8Encoding($false)
 
+# The README promises the same configuration as the standalone basic example.
+$basicPath = Join-Path $repoRoot 'examples/basic/main.tf'
+$basic = [IO.File]::ReadAllText($basicPath).Replace("`r`n", "`n").TrimEnd()
+$readme = [IO.File]::ReadAllText((Join-Path $repoRoot 'README.md')).Replace("`r`n", "`n")
+$snippet = ('```hcl', $basic, '```') -join "`n"
+if (-not $readme.Contains($snippet)) {
+    throw 'The README quick start must match examples/basic/main.tf. Update both together.'
+}
+& $terraformCommand fmt -check $basicPath
+if ($LASTEXITCODE -ne 0) { throw 'Run terraform fmt or tofu fmt on examples/basic/main.tf.' }
+
 # Check local inline and reference-style Markdown links, including llms.txt
 # links to this repository's master branch. External URLs and anchors are not
 # fetched; CI should not depend on third-party websites being available.

@@ -1,35 +1,17 @@
 terraform {
-
   required_providers {
     multipass = {
-      source  = "todoroff/multipass"
+      source = "todoroff/multipass"
     }
   }
 }
 
-provider "multipass" {
-  default_image = "lts"
-}
-
-data "multipass_images" "lts" {
-  alias = "lts"
-}
+provider "multipass" {}
 
 resource "multipass_instance" "dev" {
   name   = "dev-box"
-  image  = data.multipass_images.lts.images[0].name
+  image  = "lts"
   cpus   = 2
-  memory = "4G"
-  disk   = "15G"
-
-  networks {
-    name = "Wi-Fi"
-  }
+  memory = "2G"
+  disk   = "10G"
 }
-
-resource "multipass_alias" "shell" {
-  name     = "dev-shell"
-  instance = multipass_instance.dev.name
-  command  = "bash"
-}
-

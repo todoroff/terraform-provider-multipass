@@ -5,7 +5,7 @@ description: "Manage Canonical Multipass virtual machines and supporting resourc
 
 # Multipass Provider
 
-The Multipass provider lets you manage Canonical Multipass instances, aliases, and supporting metadata using Terraform. It shells out to the `multipass` CLI and therefore requires Multipass to be installed and available on the host where Terraform runs.
+Manage Canonical Multipass VMs, aliases, snapshots and file transfers with Terraform or OpenTofu. Install the `multipass` CLI (1.13 or newer) on the machine running Terraform or OpenTofu.
 
 ## Example Usage
 
@@ -15,15 +15,16 @@ For Pulumi, see the [Pulumi guide](guides/pulumi.md) and [TypeScript/Python exam
 terraform {
   required_providers {
     multipass = {
-      source  = "todoroff/multipass"
+      source = "todoroff/multipass"
     }
   }
 }
 
-provider "multipass" {
-  multipass_path  = "/usr/bin/multipass" # optional
-  command_timeout = 180                  # optional, seconds
-  default_image   = "lts"                # optional
+provider "multipass" {}
+
+resource "multipass_instance" "dev" {
+  name  = "dev-box"
+  image = "lts"
 }
 ```
 
